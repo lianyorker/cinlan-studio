@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto'
 import { mediaTaskDetails, providerTaskId, resultError, resultUrls } from '../generation'
+import { checkedImageProviderPayload, imagePayloadAccepted, ImageProviderResponseError, imageSubmissionAccepted } from './image-response'
 import { newRequestId, sanitizeHeader, Sub2ApiError, sub2apiFetch } from '../sub2api'
 
 export interface ProviderReference {
@@ -36,7 +38,7 @@ const GPT_IMAGE_MAX_EDGE = 3840
 export const GPT_IMAGE_PROVIDER_SAFE_SIZE = '1024x1024'
 
 export function isGptImageSizeValidationError(error: unknown) {
-  if (!(error instanceof Sub2ApiError)) return false
+  if (!(error instanceof Sub2ApiError) || imageSubmissionAccepted(error)) return false
   const text = `${error.code || ''} ${error.message}`
   return /size\s+must\s+be\s+a\s+width\s*[x×]?\s*height\s+string/i.test(text)
     || /\$?width\s+must\s+be\s+one\s+of\b/i.test(text)
@@ -169,7 +171,21 @@ function editForm(input: {
 }
 
 function retryableGroupError(error: unknown) {
-  return error instanceof Sub2ApiError && /image generation is not enabled for this group/i.test(error.message)
+  return error instanceof Sub2ApiError && !imageSubmissionAccepted(error) && /image generation is not enabled for this group/i.test(error.message)
+}
+
+function opaqueTerminalFailure(error: unknown) {
+  if (!(error instanceof Sub2ApiError) || imageSubmissionAccepted(error)) return false
+  const summary = `${error.code ?? ''} ${error.message}`
+  return /bad_response_status_code/i.test(summary)
+    && /status\s*=\s*failed/i.test(summary)
+    && /无明确可重试依据|no (?:clear|explicit) retry(?:able)? (?:basis|reason)/i.test(summary)
+}
+
+function retryableOpaqueTerminalFailure(error: unknown) {
+  if (!opaqueTerminalFailure(error)) return false
+  const summary = error instanceof Sub2ApiError ? `${error.code ?? ''} ${error.message}` : ''
+  return !/moderation|safety|content[ _-]?(?:policy|rule)|policy[ _-]?violation|nsfw|sexual|nudity|violence|self[ _-]?harm|审核|安全(?:策略|规则|拦截|拒绝)|内容(?:政策|策略|规则|审核)|违规|色情|裸露|暴力|自残/i.test(summary)
 }
 
 export function transparentBackgroundUnsupported(error: unknown) {
@@ -177,7 +193,7 @@ export function transparentBackgroundUnsupported(error: unknown) {
 }
 
 export function shouldFallbackToSynchronousImageEndpoint(error: unknown) {
-  if (!(error instanceof Sub2ApiError)) return false
+  if (!(error instanceof Sub2ApiError) || imageSubmissionAccepted(error)) return false
   if ([404, 405, 501].includes(error.status)) return true
   return /async.*(?:disabled|unsupported|not.?found|not.?enabled)/i.test(`${error.code ?? ''} ${error.message}`)
 }
@@ -219,61 +235,78 @@ export async function requestProviderImage(input: {
   delete parameters.idempotency_key
   delete parameters.count
 
-  async function send(requestParameters: Record<string, unknown>, requestPrompt: string, idempotencyKey: string) {
+  let synchronousOnly = false
+  async function send(idempotencyKey: string) {
     const headers = { 'Idempotency-Key': sanitizeHeader(idempotencyKey) }
-    if (input.references.some((reference) => reference.role === 'input')) {
+    const editing = input.references.some((reference) => reference.role === 'input')
+    const endpoint = editing ? '/v1/images/edits' : '/v1/images/generations'
+    async function attempt(synchronous: boolean) {
+      const body = editing
+        ? editForm({ ...input, parameters, stream: synchronous, compiled: input.compiled ?? false })
+        : JSON.stringify({ ...parameters, model: input.model, prompt: input.prompt, ...(input.count > 1 ? { n: input.count } : {}) })
       try {
-        return await sub2apiFetch<unknown>('/v1/images/edits/async', {
-          apiKey: input.apiKey,
-          method: 'POST',
-          headers,
-          body: editForm({ ...input, prompt: requestPrompt, parameters: requestParameters, stream: false, compiled: input.compiled ?? false }),
-          signal: requestSignal(input.signal, 45_000),
+        const result = await sub2apiFetch<unknown>(endpoint + (synchronous ? '' : '/async'), {
+          apiKey: input.apiKey, method: 'POST',
+          headers: editing && synchronous ? { ...headers, Accept: 'text/event-stream' } : headers,
+          body, signal: requestSignal(input.signal, synchronous ? 240_000 : 45_000),
         })
+        return checkedImageProviderPayload(result)
       } catch (error) {
-        if (!shouldFallbackToSynchronousImageEndpoint(error)) throw error
-        return sub2apiFetch<unknown>('/v1/images/edits', {
-          apiKey: input.apiKey,
-          method: 'POST',
-          headers: { ...headers, Accept: 'text/event-stream' },
-          body: editForm({ ...input, prompt: requestPrompt, parameters: requestParameters, stream: true, compiled: input.compiled ?? false }),
-          signal: requestSignal(input.signal, 240_000),
-        })
+        if (error instanceof Sub2ApiError && imagePayloadAccepted(error.details)) {
+          // Some gateways retain streamed frames while changing the HTTP status.
+          // Preserve their acceptance evidence before any fallback or worker retry.
+          checkedImageProviderPayload(error.details)
+          throw new ImageProviderResponseError(error.message, error.code || 'IMAGE_PROVIDER_ERROR', error.details, true, error.status)
+        }
+        throw error
       }
     }
-
-    const body = {
-      ...requestParameters,
-      model: input.model,
-      prompt: requestPrompt,
-      ...(input.count > 1 ? { n: input.count } : {}),
+    if (!synchronousOnly) {
+      try { return await attempt(false) } catch (error) {
+        if (!shouldFallbackToSynchronousImageEndpoint(error)) throw error
+        synchronousOnly = true
+      }
     }
-    try {
-      return await sub2apiFetch<unknown>('/v1/images/generations/async', { apiKey: input.apiKey, method: 'POST', headers, body: JSON.stringify(body), signal: requestSignal(input.signal, 45_000) })
-    } catch (error) {
-      if (!shouldFallbackToSynchronousImageEndpoint(error)) throw error
-      return sub2apiFetch<unknown>('/v1/images/generations', { apiKey: input.apiKey, method: 'POST', headers, body: JSON.stringify(body), signal: requestSignal(input.signal, 240_000) })
-    }
-  }
-
-  async function sendWithSizeCompatibility(requestPrompt: string, idempotencyKey: string) {
-    try {
-      return await send(parameters, requestPrompt, idempotencyKey)
-    } catch (error) {
-      if (!isGptImageSizeValidationError(error) || parameters.size === GPT_IMAGE_PROVIDER_SAFE_SIZE) throw error
-      const fallbackParameters = { ...parameters, size: GPT_IMAGE_PROVIDER_SAFE_SIZE }
-      return send(fallbackParameters, requestPrompt, idempotencyKey)
-    }
+    return attempt(true)
   }
 
   let payload: unknown
-  try {
-    payload = await sendWithSizeCompatibility(input.prompt, input.idempotencyKey)
-  } catch (error) {
-    if (!retryableGroupError(error)) throw error
-    await new Promise((resolve) => setTimeout(resolve, 800))
-    payload = await sendWithSizeCompatibility(input.prompt, input.idempotencyKey)
+  let idempotencyKey = input.idempotencyKey
+  let sizeRetried = false
+  let groupRetried = false
+  let opaqueTerminalRetried = false
+  for (;;) {
+    try { payload = await send(idempotencyKey); break } catch (error) {
+      if (!sizeRetried && /^gpt-image-/i.test(input.model) && isGptImageSizeValidationError(error) && parameters.size !== GPT_IMAGE_PROVIDER_SAFE_SIZE) {
+        sizeRetried = true
+        parameters.size = GPT_IMAGE_PROVIDER_SAFE_SIZE
+        // This is an explicitly rejected request with a changed body. Give it a
+        // distinct, deterministic key so gateways do not replay the rejected size.
+        idempotencyKey = 'image-size-' + createHash('sha256').update(sanitizeHeader(input.idempotencyKey)).update(':').update(GPT_IMAGE_PROVIDER_SAFE_SIZE).digest('hex')
+        continue
+      }
+      if (!groupRetried && retryableGroupError(error)) {
+        groupRetried = true
+        await new Promise((resolve) => setTimeout(resolve, 800))
+        input.signal?.throwIfAborted()
+        continue
+      }
+      if (synchronousOnly && !opaqueTerminalRetried && retryableOpaqueTerminalFailure(error)) {
+        opaqueTerminalRetried = true
+        idempotencyKey = 'image-terminal-' + createHash('sha256').update(sanitizeHeader(idempotencyKey)).update(':opaque-terminal-failed').digest('hex')
+        await new Promise((resolve) => setTimeout(resolve, 800))
+        input.signal?.throwIfAborted()
+        continue
+      }
+      if (error instanceof Sub2ApiError && (isGptImageSizeValidationError(error) || retryableGroupError(error) || opaqueTerminalFailure(error))) {
+        // Exhausted explicit rejections remain terminal even when a gateway
+        // wraps the upstream response in an outer HTTP 502.
+        error.retryable = false
+      }
+      throw error
+    }
   }
+
   const id = providerTaskId(payload)
   const urls = resultUrls(payload)
   if (urls.length) return { ...mediaTaskDetails(payload, id || newRequestId('image'), 'image'), status: 'COMPLETED' as const, result_urls: urls }

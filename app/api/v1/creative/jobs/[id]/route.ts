@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { creativeOwnerContext } from '@/lib/server/creative/context'
 import { CreativeCoreError } from '@/lib/server/creative/errors'
+import { validateStoredVideoInput } from '@/lib/server/creative/video-input'
 import { creativeErrorResponse } from '@/lib/server/creative/http'
 import { createCreativeJob, creativeJobDto, getJobForOwner, jobAssets, requestCreativeCancellation, softDeleteCreativeJob } from '@/lib/server/creative/repository'
 import { abortInProcessCreativeJob, scheduleCreativeDrain } from '@/lib/server/creative/worker'
@@ -28,9 +29,12 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         throw new CreativeCoreError(409, 'CREATIVE_JOB_NOT_RETRYABLE', 'Only failed or expired creative jobs can be retried')
       }
       const assets = await jobAssets(source.id)
-      const providerCredential = await resolveStudioCredential(session, 'image', source.model)
+      if (source.mode === 'VIDEO') validateStoredVideoInput(source.parameters, assets)
+      const providerCredential = await resolveStudioCredential(session, source.mode === 'VIDEO' ? 'video' : 'image', source.model)
       const parameters = {
         ...source.parameters,
+        provider_result_urls: undefined,
+        provider_result_offset: undefined,
         provider_credential_id: providerCredential.id || undefined,
         provider_group_id: providerCredential.groupId || undefined,
         provider_credential_rotation: providerCredential.rotationVersion,

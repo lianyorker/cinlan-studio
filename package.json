@@ -1,6 +1,6 @@
 {
   "name": "cinlan-studio",
-  "version": "0.2.9",
+  "version": "0.2.12",
   "private": true,
   "description": "Cinlan Studio (星澜绘坊) AI image and video creation workspace.",
   "license": "MIT",
@@ -11,15 +11,22 @@
     "db:migrate": "tsx scripts/db-migrate.ts",
     "worker:creative": "tsx scripts/creative-worker.ts",
     "test:postgres": "tsx scripts/creative-postgres-test.ts",
+    "test:video-postgres": "tsx scripts/video-postgres-test.ts",
     "test:assets": "tsx scripts/asset-thumbnail-test.ts",
     "test:markdown": "tsx scripts/markdown-render-test.tsx",
     "test:auth-errors": "tsx scripts/auth-error-test.ts",
     "test:image-size": "tsx scripts/image-size-test.ts",
     "test:provider-response": "tsx scripts/provider-response-test.ts",
+    "test:image-provider": "tsx scripts/image-provider-compatibility-test.ts",
     "test:text-stream": "tsx scripts/text-stream-test.ts",
+    "test:capabilities": "tsx scripts/model-capabilities-test.ts",
+    "test:catalog-capabilities": "tsx scripts/catalog-capabilities-test.ts",
+    "test:history-owner": "tsx scripts/history-owner-test.ts",
+    "test:reference-upload": "tsx scripts/reference-upload-test.ts",
     "test:standalone": "node scripts/standalone-smoke.mjs",
     "lint": "next lint",
-    "test:smoke": "node scripts/studio-smoke.mjs"
+    "test:smoke": "node scripts/studio-smoke.mjs",
+    "release:package": "node scripts/package-release.mjs"
   },
   "dependencies": {
     "next": "15.5.21",

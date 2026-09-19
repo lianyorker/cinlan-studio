@@ -14,7 +14,7 @@ export const CREATIVE_JOB_STATUSES = [
 ] as const
 
 export type CreativeJobStatus = typeof CREATIVE_JOB_STATUSES[number]
-export type CreativeJobMode = 'GENERATE' | 'EDIT'
+export type CreativeJobMode = 'GENERATE' | 'EDIT' | 'VIDEO'
 export type CreativeAnalysisMode = 'standard' | 'deep'
 
 export interface ModelCapabilities {
@@ -43,6 +43,7 @@ export interface CreativePlan {
 
 export interface CreativeJob {
   id: string
+  type: 'image' | 'video'
   mode: CreativeJobMode
   status: CreativeJobStatus
   model: string

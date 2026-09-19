@@ -1,8 +1,20 @@
 # Cinlan Studio
 
-Cinlan Studio is Cinlan's AI creation workspace for image generation, image editing, structured text generation, and durable creative history. Version `0.2.9` uses a same-origin Next.js BFF, PostgreSQL Creative Core, and an independent worker so long-running jobs can survive refreshes and process restarts.
+Cinlan Studio is Cinlan's AI creation workspace for image generation, image editing, structured text generation, and durable creative history. Version `0.2.12` uses a same-origin Next.js BFF, PostgreSQL Creative Core, and an independent worker so long-running jobs can survive refreshes and process restarts.
 
 **English** | [简体中文](./README.zh.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Deployment](./deploy/DEPLOY.md)
+
+## Version 0.2.12
+
+This patch retries one opaque terminal image-provider failure with a distinct idempotency key while keeping safety rejections and accepted work terminal. See the [v0.2.12 release notes](./docs/releases/v0.2.12.md).
+
+## Version 0.2.11
+
+The hotfix handles disabled upstream async image endpoints and image size rejections consistently across HTTP, JSON and streamed responses. See the [hotfix release notes](./docs/releases/v0.2.11.md).
+
+## Version 0.2.10
+
+This release adds account-scoped browser history, durable video jobs and assets, a complete searchable model catalog, and image draft recovery. Upgrades require the new database migration. See the [release notes](./docs/releases/v0.2.10.md).
 
 ## Features
 
@@ -25,7 +37,7 @@ The model catalog is resolved dynamically from the signed-in Sub2API account. `G
 Browser
   -> Cinlan Studio /api/v1/* (Next.js BFF)
        -> PostgreSQL (owners, jobs, events, assets, versions, managed credentials)
-       -> CREATIVE_ASSET_STORAGE_DIR (original images and derived thumbnails)
+       -> CREATIVE_ASSET_STORAGE_DIR (original images, video assets, and derived image thumbnails)
 
 Creative Worker
   -> PostgreSQL lease queue
@@ -35,7 +47,7 @@ Creative Worker
 
 Account sessions use an AES-256-GCM encrypted HttpOnly cookie. PostgreSQL stores encrypted Sub2API identity tokens and one reusable managed key per owner/group. Raw secrets must not be logged, committed, documented, or packaged.
 
-Creative Core supports PostgreSQL only. Image bytes are stored on the filesystem, while PostgreSQL stores metadata and ownership. WebP previews under `CREATIVE_ASSET_STORAGE_DIR/.thumbnails` are derived cache files and can be regenerated.
+Creative Core supports PostgreSQL only. Image and video bytes are stored on the filesystem, while PostgreSQL stores metadata and ownership. WebP previews under `CREATIVE_ASSET_STORAGE_DIR/.thumbnails` are derived cache files and can be regenerated.
 
 ## Requirements
 

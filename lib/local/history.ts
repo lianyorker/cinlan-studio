@@ -5,6 +5,8 @@
  * 새로고침 후에도 히스토리 그리드에 남게 한다. 최근 MAX_ITEMS개만 유지.
  */
 
+import { notifyLocalHistoryChanged } from './history-events'
+
 export interface LocalHistoryItem {
   id: string
   prompt: string
@@ -55,6 +57,7 @@ export async function saveLocalGeneration(item: LocalHistoryItem, blob: Blob): P
       for (const e of excess) await tx(db, 'readwrite', (s) => s.delete(e.id))
     }
     db.close()
+    notifyLocalHistoryChanged()
   } catch {
     // 저장 실패는 치명적이지 않음 — 이번 세션의 objectUrl은 계속 동작
   }
@@ -78,6 +81,7 @@ export async function deleteLocalGeneration(id: string): Promise<void> {
     const db = await openDb()
     await tx(db, 'readwrite', (s) => s.delete(id))
     db.close()
+    notifyLocalHistoryChanged()
   } catch {
     // 무시
   }

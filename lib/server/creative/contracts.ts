@@ -12,7 +12,7 @@ export function creativeTaskContract(job: CreativeJob): Task & { task_id: string
   return {
     id: job.id,
     task_id: job.id,
-    type: 'image',
+    type: job.mode === 'VIDEO' ? 'video' : 'image',
     model: job.model,
     status: compatibleCreativeStatus(job.status),
     result_url: job.result_url || undefined,
@@ -28,7 +28,7 @@ export function creativeGenerationContract(job: CreativeJob): CloudGeneration {
   const requestedCount = Number(job.parameters.count || 1)
   return {
     id: job.id,
-    type: 'image',
+    type: job.mode === 'VIDEO' ? 'video' : 'image',
     model: job.model,
     prompt: job.prompt,
     status: compatibleCreativeStatus(job.status),

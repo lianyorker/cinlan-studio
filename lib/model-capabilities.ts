@@ -28,9 +28,13 @@ const GPT_IMAGE: ModelCapabilities = {
   resolutions: [],
 }
 
+/** GPT Image versions and provider aliases share the image generation/edit API. */
+export function isGptImageModel(slug: string) {
+  return /^gpt-image-\d+(?:[.-][a-z0-9]+)*$/i.test(slug.trim())
+}
+
 export function modelCapabilitiesForSlug(slug: string, type: string): ModelCapabilities | undefined {
   if (type !== 'image') return undefined
-  const lower = slug.toLowerCase()
-  if (lower === 'gpt-image-2' || /^gpt-image-1(?:\.5)?$/.test(lower) || lower.startsWith('mock-')) return { ...GPT_IMAGE }
+  if (isGptImageModel(slug) || slug.toLowerCase().startsWith('mock-')) return { ...GPT_IMAGE }
   return { ...GENERIC_IMAGE }
 }

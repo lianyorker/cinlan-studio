@@ -1,12 +1,13 @@
 import { NextResponse } from 'next/server'
 import { imageSizeIntentFromPrompt } from '@/lib/image-aspect-ratio'
+import { IMAGE_PROMPT_MAX_LENGTH } from '@/lib/prompt-limits'
 import { requireGenerationSession, canonicalBody, mediaTaskDetails, providerTaskId, resultError, resultUrls } from '@/lib/server/generation'
-import { safeIdempotencyKey, Sub2ApiError, sub2apiFetch } from '@/lib/server/sub2api'
+import { safeIdempotencyKey, Sub2ApiError } from '@/lib/server/sub2api'
 import { creativeCoreConfigured } from '@/lib/server/creative/config'
 import { creativeTaskContract } from '@/lib/server/creative/contracts'
 import { creativeErrorResponse } from '@/lib/server/creative/http'
 import { submitCreativeImageJob } from '@/lib/server/creative/submission'
-import { GPT_IMAGE_PROVIDER_SAFE_SIZE, isGptImageSizeValidationError, normalizeGptImageSize, shouldFallbackToSynchronousImageEndpoint } from '@/lib/server/creative/provider'
+import { normalizeGptImageSize, requestProviderImage } from '@/lib/server/creative/provider'
 import { CreativeCoreError } from '@/lib/server/creative/errors'
 import { withStudioCredential } from '@/lib/server/creative/provider-credentials'
 
@@ -53,49 +54,6 @@ async function parseInput(request: Request): Promise<{ input: Record<string, unk
   return { input, references: await Promise.all(files.map(fileReferenceImage)) }
 }
 
-function editPrompt(prompt: string, referenceCount: number, transparentBackground: boolean) {
-  return [
-    referenceCount > 1
-      ? 'Use every attached image as visual input. Treat the first image as the primary composition and the remaining images as supporting identity, style, subject, or material references.'
-      : 'Use the attached image as the primary visual reference.',
-    'Follow the user instruction precisely while preserving recognizable identity and key visual elements unless the instruction explicitly asks to replace them.',
-    transparentBackground
-      ? 'Render the background with real alpha transparency. Never draw a checkerboard, gray-and-white grid, or simulated transparency pattern into the image.'
-      : '',
-    'Return one coherent, standalone finished image. Do not draw model names, comparison grids, UI chrome, or explanatory labels unless the user explicitly asks for those elements to appear in the image.',
-    `User instruction: ${prompt}`,
-  ].filter(Boolean).join('\n\n')
-}
-
-function editForm(input: Record<string, unknown>, references: ReferenceImage[], model: string, prompt: string, count: number, stream = false) {
-  if (!references.length) throw new Sub2ApiError(400, '请先上传至少一张参考图', 'INVALID_REFERENCE_IMAGE')
-  const form = new FormData()
-  form.append('model', model)
-  form.append('prompt', editPrompt(prompt, references.length, String(input.background || '').toLowerCase() === 'transparent'))
-  if (count > 1) form.append('n', String(count))
-  for (const key of ['quality', 'size', 'background', 'output_format', 'output_compression', 'input_fidelity']) {
-    if (input[key] !== undefined && input[key] !== '') form.append(key, String(input[key]))
-  }
-  if (stream) {
-    form.append('stream', 'true')
-    form.append('partial_images', '1')
-  }
-  for (const reference of references) {
-    const buffer = new ArrayBuffer(reference.bytes.byteLength)
-    new Uint8Array(buffer).set(reference.bytes)
-    form.append(references.length > 1 ? 'image[]' : 'image', new Blob([buffer], { type: reference.mime }), reference.filename)
-  }
-  return form
-}
-
-function groupImageDisabled(error: unknown) {
-  return error instanceof Sub2ApiError && /image generation is not enabled for this group/i.test(error.message)
-}
-
-function wait(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 export async function POST(request: Request) {
   if (creativeCoreConfigured()) {
     try {
@@ -137,53 +95,14 @@ export async function POST(request: Request) {
     }
     delete body.aspectRatio
     if (!model || !prompt.trim()) return NextResponse.json({ message: '模型和 Prompt 不能为空' }, { status: 400 })
+    if (prompt.trim().length > IMAGE_PROMPT_MAX_LENGTH) return NextResponse.json({ message: `提示词不能超过 ${IMAGE_PROMPT_MAX_LENGTH} 个字符`, code: 'CREATIVE_REQUEST_TOO_LARGE' }, { status: 400 })
     const requestId = safeIdempotencyKey(input.idempotency_key, 'image')
-    const headers = { 'Idempotency-Key': requestId }
-    async function requestImage(apiKey: string, requestBody: Record<string, unknown>, requestHeaders: Record<string, string>, requestPrompt = prompt) {
-      if (references.length) {
-        try {
-          return await sub2apiFetch('/v1/images/edits/async', {
-            apiKey,
-            method: 'POST',
-            headers: requestHeaders,
-            body: editForm(requestBody, references, model, requestPrompt, count),
-            signal: AbortSignal.timeout(45_000),
-          })
-        } catch (error) {
-          if (!shouldFallbackToSynchronousImageEndpoint(error)) throw error
-          return sub2apiFetch('/v1/images/edits', {
-            apiKey,
-            method: 'POST',
-            headers: { ...requestHeaders, Accept: 'text/event-stream' },
-            body: editForm(requestBody, references, model, requestPrompt, count, true),
-            signal: AbortSignal.timeout(240_000),
-          })
-        }
-      }
-      try {
-        return await sub2apiFetch('/v1/images/generations/async', { apiKey, method: 'POST', headers: requestHeaders, body: JSON.stringify(requestBody), signal: AbortSignal.timeout(45_000) })
-      } catch (error) {
-        if (!shouldFallbackToSynchronousImageEndpoint(error)) throw error
-        return sub2apiFetch('/v1/images/generations', { apiKey, method: 'POST', headers: requestHeaders, body: JSON.stringify(requestBody), signal: AbortSignal.timeout(240_000) })
-      }
-    }
-    async function requestImageWithCompatibility(apiKey: string, requestBody: Record<string, unknown>, requestHeaders: Record<string, string>, requestPrompt = prompt) {
-      try {
-        return await requestImage(apiKey, requestBody, requestHeaders, requestPrompt)
-      } catch (error) {
-        if (!/^gpt-image-/i.test(model) || !isGptImageSizeValidationError(error) || requestBody.size === GPT_IMAGE_PROVIDER_SAFE_SIZE) throw error
-        return requestImage(apiKey, { ...requestBody, size: GPT_IMAGE_PROVIDER_SAFE_SIZE }, requestHeaders, requestPrompt)
-      }
-    }
-    const result = await withStudioCredential(session, 'image', model, async (credential) => {
-      try {
-        return await requestImageWithCompatibility(credential.apiKey, body, headers)
-      } catch (error) {
-        if (!groupImageDisabled(error)) throw error
-        await wait(800)
-        return requestImageWithCompatibility(credential.apiKey, body, headers)
-      }
-    })
+    const result = await withStudioCredential(session, 'image', model, (credential) => requestProviderImage({
+      apiKey: credential.apiKey, model, prompt, count, parameters: body,
+      references: references.map((reference) => ({ ...reference, role: 'input' as const })),
+      idempotencyKey: requestId, signal: request.signal,
+    }))
+
     const id = providerTaskId(result)
     const urls = resultUrls(result)
     if (urls.length) {

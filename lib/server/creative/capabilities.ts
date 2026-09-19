@@ -1,6 +1,7 @@
 import type { ModelCapabilities } from '@/lib/creative-types'
 import type { Model } from '@/lib/types'
 import { modelCapabilitiesForSlug } from '@/lib/model-capabilities'
+import { parseVideoCapabilityOverrides, resolveVideoCapabilities, videoCapabilitiesMetadata, videoFormConfig, VIDEO_CAPABILITIES_ENV } from '@/lib/video-capabilities'
 import { creativeCoreConfigured } from './config'
 import { creativeQuery } from './db'
 
@@ -20,28 +21,49 @@ function validCapabilities(value: unknown): value is ModelCapabilities {
 }
 
 async function verifiedCapabilities(slugs: string[]) {
-  if (!creativeCoreConfigured() || !slugs.length) return new Map<string, ModelCapabilities>()
+  if (!creativeCoreConfigured() || !slugs.length) return new Map<string, unknown>()
   const result = await creativeQuery<CapabilityRow>(
     `SELECT model_slug, capabilities
        FROM model_capabilities
       WHERE model_slug = ANY($1::text[]) AND verified_at IS NOT NULL`,
     [slugs]
   )
-  return new Map(result.rows.filter((row) => validCapabilities(row.capabilities)).map((row) => [row.model_slug, row.capabilities as ModelCapabilities]))
+  return new Map(result.rows.map((row) => [row.model_slug, row.capabilities]))
 }
 
 export async function resolveModelCapabilities(slug: string, type: string) {
-  const configured = await verifiedCapabilities([slug])
-  return configured.get(slug) ?? modelCapabilitiesForSlug(slug, type)
+  const configured = (await verifiedCapabilities([slug])).get(slug)
+  return validCapabilities(configured) ? configured : modelCapabilitiesForSlug(slug, type)
+}
+
+/** Pass the upstream /models entry as metadata when that model publishes constraints. */
+export async function resolveVideoModelCapabilities(slug: string, metadata?: unknown) {
+  const configured = parseVideoCapabilityOverrides(process.env[VIDEO_CAPABILITIES_ENV]).get(slug.trim().toLowerCase())
+  if (configured) return resolveVideoCapabilities(slug, { configured })
+  const verified = (await verifiedCapabilities([slug])).get(slug)
+  return resolveVideoCapabilities(slug, {
+    verified: verified === undefined ? undefined : videoCapabilitiesMetadata({ capabilities: verified }) ?? videoCapabilitiesMetadata(verified) ?? verified,
+    metadata: videoCapabilitiesMetadata(metadata),
+  })
 }
 
 export async function applyVerifiedCapabilities(models: Model[]) {
-  if (!creativeCoreConfigured() || !models.length) return models
-  try {
-    const configured = await verifiedCapabilities(models.map((model) => model.slug))
-    return models.map((model) => configured.has(model.slug) ? { ...model, capabilities: configured.get(model.slug) } : model)
-  } catch (error) {
+  const overrides = parseVideoCapabilityOverrides(process.env[VIDEO_CAPABILITIES_ENV])
+  let configured = new Map<string, unknown>()
+  try { configured = await verifiedCapabilities(models.map((model) => model.slug)) } catch (error) {
     console.error('[creative-core] model capability lookup failed', { message: error instanceof Error ? error.message : String(error) })
-    return models
   }
+  return models.map((model) => {
+    const verified = configured.get(model.slug)
+    if (model.type === 'video') {
+      if (verified === undefined && !overrides.has(model.slug.toLowerCase())) return model
+      const video = resolveVideoCapabilities(model.slug, {
+        configured: overrides.get(model.slug.toLowerCase()),
+        verified: verified === undefined ? undefined : videoCapabilitiesMetadata({ capabilities: verified }) ?? videoCapabilitiesMetadata(verified) ?? verified,
+        metadata: model.video_capabilities?.source === 'metadata' || model.video_capabilities?.source === 'unknown' ? model.video_capabilities : undefined,
+      })
+      return { ...model, video_capabilities: video, form_config: videoFormConfig(video) }
+    }
+    return validCapabilities(verified) ? { ...model, capabilities: verified } : model
+  })
 }

@@ -12,10 +12,6 @@ export function takeSseFrames(buffer: string, flush = false): { frames: SseFrame
   const parts = normalized.split('\n\n')
   const remainder = flush ? '' : (parts.pop() ?? '')
   const frames = parts.map(parseSseFrame).filter((frame): frame is SseFrame => frame !== null)
-  if (flush && remainder) {
-    const last = parseSseFrame(remainder)
-    if (last) frames.push(last)
-  }
   return { frames, remainder }
 }
 
@@ -67,18 +63,14 @@ function textPart(value: unknown, depth = 0, seen = new Set<object>()): string {
   return ''
 }
 
-/** Merge a provider chunk into the rendered text without duplicating snapshots. */
+/** Incremental tokens can repeat or match any prefix of the existing text. */
 export function appendTextDelta(current: string, next: string): string {
-  if (!next) return current
-  if (!current) return next
-  if (next === current) return current
-  if (next.startsWith(current)) return next
-  if (current.startsWith(next)) return current
   return current + next
 }
 /** Extract only an incremental token/chunk, not a completed message snapshot. */
-export function incrementalTextFromPayload(value: unknown): string {
-  if (!value || typeof value !== 'object') return ''
+export function incrementalTextFromPayload(value: unknown, depth = 0, seen = new Set<object>()): string {
+  if (!value || typeof value !== 'object' || depth > 8 || seen.has(value)) return ''
+  seen.add(value)
   const object = value as Record<string, unknown>
   const choices = Array.isArray(object.choices) ? object.choices : []
   for (const choice of choices) {
@@ -100,6 +92,10 @@ export function incrementalTextFromPayload(value: unknown): string {
       const text = textPart(object[key])
       if (text) return text
     }
+  }
+  for (const key of ['result', 'output', 'response', 'data']) {
+    const text = incrementalTextFromPayload(object[key], depth + 1, seen)
+    if (text) return text
   }
   return ''
 }
@@ -140,7 +136,7 @@ export function textDeltaFromPayload(value: unknown): string {
 }
 
 export function errorMessageFromPayload(value: unknown, depth = 0, seen = new Set<object>()): string | undefined {
-  if (!value || typeof value !== 'object') return typeof value === 'string' && value.trim() ? value.trim() : undefined
+  if (!value || typeof value !== 'object') return undefined
   if (depth > 6 || seen.has(value)) return undefined
   seen.add(value)
   const object = value as Record<string, unknown>
@@ -152,12 +148,107 @@ export function errorMessageFromPayload(value: unknown, depth = 0, seen = new Se
       if (typeof nested[key] === 'string' && nested[key].trim()) return nested[key].trim()
     }
   }
-  for (const key of ['message', 'detail', 'error_message']) {
-    if (typeof object[key] === 'string' && object[key].trim()) return (object[key] as string).trim()
+  if (typeof object.error_message === 'string' && object.error_message.trim()) return object.error_message.trim()
+  const failed = /(?:^|[._])(?:error|failed)$/.test(String(object.type ?? object.status ?? '').toLowerCase())
+    || (typeof object.code === 'number' && object.code >= 400)
+    || error === true
+  if (failed) {
+    for (const key of ['message', 'detail']) {
+      if (typeof object[key] === 'string' && object[key].trim()) return (object[key] as string).trim()
+    }
   }
   for (const key of ['data', 'result', 'response', 'output']) {
     const nested = errorMessageFromPayload(object[key], depth + 1, seen)
     if (nested) return nested
   }
   return undefined
+}
+
+export class TextStreamError extends Error {
+  constructor(public readonly code: 'EMPTY_RESULT' | 'INCOMPLETE_STREAM' | 'UPSTREAM_ERROR', message = '') {
+    super(message || code)
+    this.name = 'TextStreamError'
+  }
+}
+
+function isTextSnapshot(value: unknown, depth = 0): boolean {
+  if (!value || typeof value !== 'object' || depth > 8) return false
+  const object = value as Record<string, unknown>
+  if (['response.completed', 'response.output_text.done', 'snapshot'].includes(String(object.type ?? ''))) return true
+  if (Array.isArray(object.choices) && object.choices.some((choice) => choice && typeof choice === 'object' && (choice as Record<string, unknown>).message !== undefined)) return true
+  return ['data', 'result', 'response', 'output'].some((key) => isTextSnapshot(object[key], depth + 1))
+}
+
+function completedPayload(value: unknown, depth = 0): boolean {
+  if (!value || typeof value !== 'object' || depth > 8) return false
+  const object = value as Record<string, unknown>
+  if (['response.completed', 'message_stop', 'done'].includes(String(object.type ?? ''))) return true
+  if (Array.isArray(object.choices) && object.choices.some((choice) => choice && typeof choice === 'object' && Boolean((choice as Record<string, unknown>).finish_reason))) return true
+  return ['data', 'result', 'response', 'output'].some((key) => completedPayload(object[key], depth + 1))
+}
+
+/** Read one response, preserving deltas and stopping even if the provider keeps the connection open. */
+export async function readTextStream(body: ReadableStream<Uint8Array>, onText: (text: string) => void, signal?: AbortSignal): Promise<string> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let text = ''
+  let completed = false
+  const cancel = () => { void reader.cancel(signal?.reason).catch(() => {}) }
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    signal?.throwIfAborted()
+    while (true) {
+      const { value, done } = await reader.read().catch((error) => {
+        if (signal?.aborted) throw error
+        throw new TextStreamError('INCOMPLETE_STREAM')
+      })
+      signal?.throwIfAborted()
+      if (value) buffer += decoder.decode(value, { stream: true })
+      if (done) buffer += decoder.decode()
+      const parsed = takeSseFrames(buffer, done)
+      buffer = parsed.remainder
+      let terminalFrame = false
+      for (const frame of parsed.frames) {
+        if (frame.data.trim() === '[DONE]') {
+          completed = true
+          terminalFrame = true
+          break
+        }
+        let payload = parseJsonData(frame.data)
+        if (frame.event !== 'message' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          const object = payload as Record<string, unknown>
+          payload = { ...object, type: object.type ?? frame.event }
+        }
+        const errorEvent = /(?:^|[._])(?:error|failed)$/.test(frame.event)
+        const error = errorMessageFromPayload(errorEvent ? { error: payload } : payload)
+        if (error || errorEvent) throw new TextStreamError('UPSTREAM_ERROR', error)
+        const delta = incrementalTextFromPayload(payload)
+        const chunk = delta || textDeltaFromPayload(payload)
+        // Only explicit deltas can be appended unconditionally; older providers also send cumulative text fields.
+        const next = delta ? appendTextDelta(text, delta)
+          : !chunk ? text
+          : isTextSnapshot(payload) || chunk.startsWith(text) ? chunk
+          : text.startsWith(chunk) ? text
+          : text + chunk
+        if (next !== text) {
+          text = next
+          onText(text)
+        }
+        if (completedPayload(payload)) {
+          completed = true
+          terminalFrame = true
+          break
+        }
+      }
+      if (terminalFrame || done) break
+    }
+    if (!completed) throw new TextStreamError('INCOMPLETE_STREAM')
+    if (!text.trim()) throw new TextStreamError('EMPTY_RESULT')
+    return text
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
 }

@@ -7,6 +7,7 @@ import { CreativeCoreError } from '@/lib/server/creative/errors'
 import { studioFeatureHealth, withStudioCredential } from '@/lib/server/creative/provider-credentials'
 import type { StudioCapability } from '@/lib/server/studio-config'
 import type { Model } from '@/lib/types'
+import { parseVideoCapabilityOverrides, VideoCapabilityConfigurationError, VIDEO_CAPABILITIES_ENV } from '@/lib/video-capabilities'
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' }
 
@@ -23,6 +24,11 @@ function catalogErrorMessage(error: Sub2ApiError | CreativeCoreError | undefined
 }
 
 export async function GET() {
+  // Validate operator configuration before returning either the preview or authenticated catalog.
+  try { parseVideoCapabilityOverrides(process.env[VIDEO_CAPABILITIES_ENV]) } catch (error) {
+    if (!(error instanceof VideoCapabilityConfigurationError)) throw error
+    return NextResponse.json({ models: [], authoritative: true, degraded: true, error: { status: error.status, code: error.code, message: error.message } }, { status: error.status, headers: NO_STORE_HEADERS })
+  }
   const session = await getStudioSession()
   const health = await studioFeatureHealth(session)
   const enabled = (['image', 'text', 'video'] as const).filter((capability) => health.features[capability])

@@ -1,48 +1,47 @@
 import type { Model } from '@/lib/types'
-import { modelCapabilitiesForSlug } from '@/lib/model-capabilities'
+import { isGptImageModel, modelCapabilitiesForSlug } from '@/lib/model-capabilities'
+import { parseVideoCapabilityOverrides, resolveVideoCapabilities, videoCapabilitiesMetadata, videoFormConfig, VIDEO_CAPABILITIES_ENV, type VideoModelCapabilities } from '@/lib/video-capabilities'
 
-const IMAGE_QUALITY_FIELD = {
-  type: 'quality',
-  options: ['low', 'medium', 'high'],
-  default: 'high',
-}
+const IMAGE_QUALITY_FIELD = { type: 'quality', options: ['low', 'medium', 'high'], default: 'high' }
+const REASONING_EFFORT_FIELD = { type: 'reasoning_effort', options: ['low', 'medium', 'high', 'xhigh'], default: 'xhigh' }
 
-const VIDEO_ASPECT_FIELD = {
-  type: 'aspect_ratio',
-  options: ['16:9', '9:16', '1:1'],
-  default: '16:9',
-}
-
-const VIDEO_DURATION_FIELD = {
-  type: 'duration',
-  options: [5, 8, 10, 15],
-  default: 8,
-}
-
-const REASONING_EFFORT_FIELD = {
-  type: 'reasoning_effort',
-  options: ['low', 'medium', 'high', 'xhigh'],
-  default: 'xhigh',
-}
-
-const FALLBACK: Model[] = [
-  { slug: 'gpt-image-2', name: 'GPT Image 2', type: 'image', creator: 'OpenAI', form_config: { fields: [IMAGE_QUALITY_FIELD] } },
-  { slug: 'grok-imagine-image', name: 'Grok Imagine', type: 'image', creator: 'xAI' },
-  { slug: 'grok-imagine-video', name: 'Grok Imagine Video', type: 'video', creator: 'xAI', form_config: { fields: [VIDEO_ASPECT_FIELD, VIDEO_DURATION_FIELD] } },
-  { slug: 'gpt-4.1-mini', name: 'GPT-4.1 mini', type: 'text', creator: 'OpenAI' },
+const FALLBACK = [
+  { id: 'gpt-image-2', name: 'GPT Image 2', type: 'image', creator: 'OpenAI' },
+  { id: 'grok-imagine-image', name: 'Grok Imagine', type: 'image', creator: 'xAI' },
+  { id: 'grok-imagine-video', name: 'Grok Imagine Video', type: 'video', creator: 'xAI' },
+  { id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', type: 'text', creator: 'OpenAI' },
 ]
 
-function classify(id: string): Model['type'] {
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+function string(value: unknown) { return typeof value === 'string' ? value.trim() : '' }
+
+function classify(id: string, entry: Record<string, unknown>, configuredVideo: boolean): Model['type'] {
+  const explicit = string(entry.type ?? entry.model_type).toLowerCase()
+  if (['image', 'video', 'text'].includes(explicit)) return explicit
+  const modalities = entry.output_modalities ?? record(entry.modalities)?.output ?? record(entry.capabilities)?.output_modalities
+  if (Array.isArray(modalities)) {
+    if (modalities.includes('video')) return 'video'
+    if (modalities.includes('image')) return 'image'
+    if (modalities.includes('text')) return 'text'
+  }
+  const capability = record(entry.capabilities)
+  const metadata = record(entry.metadata)
+  const videoMetadata = entry.video_capabilities !== undefined || capability?.video !== undefined || metadata?.video_capabilities !== undefined
+    || capability?.video_input !== undefined || capability?.durations !== undefined || metadata?.video_input !== undefined || metadata?.durations !== undefined
+  const formFields = record(entry.form_config)?.fields
+  const videoField = Array.isArray(formFields) && formFields.some((field) => ['video_upload', 'duration'].includes(String(record(field)?.type)))
+  if (configuredVideo || videoMetadata || videoField) return 'video'
   const lower = id.toLowerCase()
   if (/(video|veo|sora|kling|seedance|hailuo|vidu|pixverse)/.test(lower)) return 'video'
-  if (/(image|dall-e|imagen|nano-banana|grok-imagine)/.test(lower)) return 'image'
+  if (/(image|dall-e|imagen|nano-banana|grok-imagine)/.test(lower) || /^(seedream|flux|recraft|ideogram)(?:[-_.]|$)/.test(lower)) return 'image'
   return 'text'
 }
 
 function displayName(id: string) {
-  return id
-    .replace(/[-_]+/g, ' ')
-    .replace(/\b\w/g, (char) => char.toUpperCase())
+  return id.replace(/[-_]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase())
 }
 
 function creatorFor(slug: string, type: Model['type']) {
@@ -67,44 +66,39 @@ function creatorFor(slug: string, type: Model['type']) {
 
 function formConfigFor(slug: string, type: Model['type']) {
   const lower = slug.toLowerCase()
-  if (type === 'image' && (lower === 'gpt-image-2' || lower === 'mock-sync-image')) {
-    return { fields: [IMAGE_QUALITY_FIELD] }
-  }
-  if (type === 'image' && /^gpt-image-1(?:\.5)?$/.test(lower)) {
-    return { fields: [IMAGE_QUALITY_FIELD] }
-  }
-  if (type === 'text' && (/^gpt-5(?:[.-]|$)/.test(lower) || /^o[134](?:-|$)/.test(lower) || lower.includes('codex'))) {
-    return { fields: [REASONING_EFFORT_FIELD] }
-  }
-  if (type === 'video') {
-    return { fields: [VIDEO_ASPECT_FIELD, VIDEO_DURATION_FIELD] }
-  }
+  if (type === 'image' && (isGptImageModel(slug) || lower === 'mock-sync-image')) return { fields: [IMAGE_QUALITY_FIELD] }
+  if (type === 'text' && (/^gpt-5(?:[.-]|$)/.test(lower) || /^o[134](?:-|$)/.test(lower) || lower.includes('codex'))) return { fields: [REASONING_EFFORT_FIELD] }
   return undefined
 }
 
-export function normalizeModels(payload: unknown): Model[] {
-  const raw = payload && typeof payload === 'object' && Array.isArray((payload as { data?: unknown }).data)
-    ? (payload as { data: Array<{ id?: string; name?: string }> }).data
-    : Array.isArray(payload) ? payload as Array<{ id?: string; name?: string }> : []
-  const models = raw
-    .map((entry) => String(entry.id ?? entry.name ?? '').trim())
-    .filter(Boolean)
-    .map((slug) => {
-      const type = classify(slug)
-      return {
-        slug,
-        name: displayName(slug),
-        type,
-        creator: creatorFor(slug, type),
-        form_config: formConfigFor(slug, type),
-        capabilities: modelCapabilitiesForSlug(slug, type),
-      } as Model
-    })
-  const supported = models.filter((model) => model.type !== 'text')
-  const text = models.filter((model) => model.type === 'text').slice(0, 12)
-  return [...supported, ...text]
+export interface CatalogOptions {
+  videoOverrides?: Map<string, VideoModelCapabilities>
 }
 
-export function fallbackModels() {
-  return FALLBACK.map((model) => ({ ...model, capabilities: modelCapabilitiesForSlug(model.slug, model.type) }))
+/** Preserve the complete upstream catalog, including explicit model metadata. */
+export function normalizeModels(payload: unknown, options: CatalogOptions = {}): Model[] {
+  const root = record(payload)
+  const raw = Array.isArray(root?.data) ? root.data : Array.isArray(root?.models) ? root.models : Array.isArray(payload) ? payload : []
+  const videoOverrides = options.videoOverrides ?? parseVideoCapabilityOverrides(process.env[VIDEO_CAPABILITIES_ENV])
+  const models = new Map<string, Model>()
+  for (const rawEntry of raw) {
+    const entry = typeof rawEntry === 'string' ? { id: rawEntry } : record(rawEntry)
+    if (!entry) continue
+    const slug = string(entry.id) || string(entry.slug) || string(entry.name)
+    if (!slug || models.has(slug)) continue
+    const configured = videoOverrides.get(slug.toLowerCase())
+    const type = classify(slug, entry, configured !== undefined)
+    const video = type === 'video' ? resolveVideoCapabilities(slug, { metadata: videoCapabilitiesMetadata(entry), configured }) : undefined
+    models.set(slug, {
+      slug, name: string(entry.name) || displayName(slug), type,
+      creator: string(entry.creator) || string(entry.provider) || creatorFor(slug, type),
+      form_config: video ? videoFormConfig(video) : record(entry.form_config) ?? formConfigFor(slug, type),
+      capabilities: modelCapabilitiesForSlug(slug, type),
+      ...(video ? { video_capabilities: video } : {}),
+    })
+  }
+  const all = [...models.values()]
+  return [...all.filter((model) => model.type !== 'text'), ...all.filter((model) => model.type === 'text')]
 }
+
+export function fallbackModels(options: CatalogOptions = {}) { return normalizeModels(FALLBACK, options) }

@@ -1,13 +1,13 @@
 # Creative Core Delivery Baseline
 
-Last updated: 2026-08-11.
+Last updated: 2026-09-18 (v0.2.10).
 
 ## Decisions
 
 | ID | Decision | Status |
 | --- | --- | --- |
 | CC-001 | Implement A+ Core with PostgreSQL only. | Approved |
-| CC-002 | Store asset metadata in PostgreSQL and image bytes on persistent disk. | Approved |
+| CC-002 | Store asset metadata in PostgreSQL and image/video bytes on persistent disk. | Approved |
 | CC-003 | Keep `/api/v1/generate/image` as a compatibility facade and use durable jobs when `DATABASE_URL` is configured. | Approved |
 | CC-004 | Display bounded activity summaries, never hidden model chain-of-thought. | Approved |
 | CC-005 | Keep planner depth, provider quality, and output resolution as separate concepts. | Approved |
@@ -15,16 +15,16 @@ Last updated: 2026-08-11.
 | CC-007 | Use the authorized PostgreSQL database only for isolated validation; do not retain test rows. | Approved |
 | CC-008 | Production target is `studio.cinlan.online` with local PostgreSQL database `cinlan-studio`; credentials remain external configuration. | Approved |
 | CC-009 | Build Linux runtime artifacts on Linux; Windows standalone output is validation-only. | Approved |
-| CC-010 | Image, text, and video navigation is capability-configured; durable Creative Core jobs remain image-only. | Approved |
+| CC-010 | Image, text, and video navigation is capability-configured; durable Creative Core jobs support images and videos. | Approved |
 | CC-011 | Support Sub2API Custom Page iframe and new-window SSO by validating URL tokens upstream, matching `user_id`, and storing only an encrypted HttpOnly session. | Approved |
 | CC-012 | Evaluate `frame-ancestors` at runtime and allow `https://api.cinlan.online`; never bake production embedding policy into a Windows build. | Approved |
 
 ## Delivered scope
 
-- Durable text-to-image, image edit, and multi-image edit jobs.
+- Durable text-to-image, image edit, multi-image edit, and video jobs.
 - Structured creative planning with deterministic fallback.
 - PostgreSQL owners, encrypted worker credentials, jobs, events, assets, model capabilities, and versions.
-- Persistent filesystem storage for reference and result image bytes.
+- Persistent filesystem storage for reference and result image/video bytes, with owner-scoped HTTP Range playback.
 - Recoverable provider submission and polling through a leased worker.
 - Reconnectable activity events and server-backed paginated history.
 - Capability-driven controls and distinct quality/resolution semantics.
@@ -42,13 +42,15 @@ Last updated: 2026-08-11.
 - Multi-node asset replication or object storage.
 - Raw model chain-of-thought or fabricated reasoning traces.
 - Enabling unsupported provider features based only on a model slug.
-- Claiming durable Creative Core jobs for text or video generation.
+- Durable Creative Core jobs for text generation.
 
 ## State machine
 
 ```text
 CREATED -> ANALYZING -> READY -> QUEUED -> RUNNING -> VALIDATING -> COMPLETED
 ```
+
+Video jobs skip creative image planning: `CREATED -> QUEUED -> RUNNING -> VALIDATING -> COMPLETED`. The worker records the upstream task ID and completed-result URLs before downloading video assets, allowing recovery across worker restarts.
 
 Terminal alternatives: `PARTIAL_SUCCESS`, `FAILED`, `CANCELLED`, `EXPIRED`.
 

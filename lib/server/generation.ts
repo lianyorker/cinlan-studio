@@ -42,6 +42,14 @@ export function normalizedStatus(value: unknown) {
 const RESULT_CONTAINER_KEYS = ['events', 'result', 'results', 'data', 'images', 'image', 'artifacts', 'artifact', 'outputs', 'output', 'files', 'file', 'media', 'video', 'task', 'job', 'response', 'meta']
 const RESULT_URL_KEYS = ['image_url', 'imageUrl', 'image_urls', 'imageUrls', 'video_url', 'videoUrl', 'video_urls', 'videoUrls', 'download_url', 'downloadUrl', 'content_url', 'contentUrl', 'result_url', 'resultUrl', 'result_urls', 'resultUrls', 'output_url', 'outputUrl', 'file_url', 'fileUrl', 'uri', 'url']
 const RESULT_BASE64_KEYS = ['b64_json', 'b64Json', 'b64', 'base64', 'image_data', 'imageData', 'image_base64', 'imageBase64']
+const RESULT_METADATA_KEYS = new Set([
+  'pollurl', 'polluri', 'thumbnail', 'thumbnailurl', 'thumbnailurls', 'thumb', 'thumburl',
+  'cover', 'coverurl', 'coverurls', 'poster', 'posterurl', 'posterurls',
+  'input', 'inputs', 'inputurl', 'inputurls', 'inputimage', 'inputimages', 'inputimageurl', 'inputimageurls',
+  'inputvideo', 'inputvideos', 'inputvideourl', 'inputvideourls',
+  'reference', 'references', 'referenceurl', 'referenceurls', 'referenceimage', 'referenceimages', 'referenceimageurl', 'referenceimageurls',
+  'request', 'parameters',
+])
 const TASK_ID_KEYS = ['task_id', 'taskId', 'taskID', 'request_id', 'requestId', 'requestID', 'job_id', 'jobId', 'jobID', 'operation_id', 'operationId', 'operationID', 'task', 'job']
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -78,7 +86,7 @@ export function resultUrl(payload: unknown): string | undefined {
 export function resultUrls(payload: unknown): string[] {
   const urls: string[] = []
   const seen = new Set<object>()
-  const mediaUrl = /^(?:https?:|data:image\/|blob:|\/)/i
+  const mediaUrl = /^(?:https?:|data:(?:image|video)\/|blob:|\/)/i
   const encodedImage = /^(?:iVBORw0KGgo|\/9j\/|UklGR|R0lGOD|PHN2Zy)/
   function visit(value: unknown, context = false, key = '', mime = 'image/png', depth = 0) {
     if (depth > 12 || value === null || value === undefined) return
@@ -104,7 +112,8 @@ export function resultUrls(payload: unknown): string[] {
     for (const [rawKey, nested] of Object.entries(value)) {
       const normalizedKey = rawKey.trim()
       const lowerKey = normalizedKey.toLowerCase()
-      if (lowerKey === 'poll_url' || lowerKey === 'pollurl' || lowerKey === 'poll_uri' || lowerKey === 'polluri') continue
+      // Provider envelopes may include posters and echoed inputs alongside the result.
+      if (RESULT_METADATA_KEYS.has(lowerKey.replace(/[_-]/g, ''))) continue
       const isBase64 = RESULT_BASE64_KEYS.some((candidate) => candidate.toLowerCase() === lowerKey)
       const isUrl = RESULT_URL_KEYS.some((candidate) => candidate.toLowerCase() === lowerKey)
       const isContainer = RESULT_CONTAINER_KEYS.some((candidate) => candidate.toLowerCase() === lowerKey)
@@ -227,14 +236,18 @@ export async function getVideoTask(id: string, apiKey: string, signal?: AbortSig
   return mediaTaskDetails(video, id, 'video')
 }
 
-export async function getTask(id: string, session: StudioSession | string | undefined, signal?: AbortSignal, type?: 'image' | 'video') {
+export async function getTask(id: string, session: StudioSession | string | undefined, signal?: AbortSignal, type?: 'image' | 'video', model?: string) {
+  if (model !== undefined && (typeof model !== 'string' || model.length > 256 || !model.trim() || /[\u0000-\u001f\u007f]/.test(model))) {
+    throw new Sub2ApiError(400, 'Model must be a non-empty string of at most 256 characters', 'INVALID_MODEL')
+  }
+  const taskModel = model?.trim()
   if (!session) throw new Sub2ApiError(401, 'Please sign in to Cinlan Studio', 'AUTH_REQUIRED')
   const read = (target: 'image' | 'video', apiKey: string) => target === 'image'
     ? getImageTask(id, apiKey, signal)
     : getVideoTask(id, apiKey, signal)
   if (type) {
     if (typeof session === 'string') return read(type, session)
-    return withStudioCredential(session, type, undefined, (credential) => read(type, credential.apiKey))
+    return withStudioCredential(session, type, taskModel, (credential) => read(type, credential.apiKey))
   }
   if (typeof session !== 'object') {
     try {
@@ -245,11 +258,11 @@ export async function getTask(id: string, session: StudioSession | string | unde
     return read('video', session)
   }
   try {
-    return await withStudioCredential(session, 'image', undefined, async (credential) => read('image', credential.apiKey))
+    return await withStudioCredential(session, 'image', taskModel, async (credential) => read('image', credential.apiKey))
   } catch (error) {
     const unavailableImageCapability = error instanceof CreativeCoreError
       && ['STUDIO_FEATURE_NOT_CONFIGURED', 'STUDIO_GROUP_NOT_FOUND'].includes(error.code)
     if (!unavailableImageCapability && (!(error instanceof Sub2ApiError) || error.status !== 404)) throw error
   }
-  return withStudioCredential(session, 'video', undefined, (credential) => read('video', credential.apiKey))
+  return withStudioCredential(session, 'video', taskModel, (credential) => read('video', credential.apiKey))
 }

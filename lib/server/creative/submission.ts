@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto'
+import { IMAGE_PROMPT_MAX_LENGTH, VIDEO_PROMPT_MAX_LENGTH } from '@/lib/prompt-limits'
+import { validateVideoGenerationInput } from '@/lib/video-capabilities'
 import type { CreativeAnalysisMode, ModelCapabilities } from '@/lib/creative-types'
 import { imageSizeIntentFromPrompt, normalizeImageAspectRatio } from '@/lib/image-aspect-ratio'
-import { assetIdFromUrl, parseDataImage, storeCreativeAsset } from './assets'
+import { assetIdFromUrl, parseDataImage, storeCreativeAsset, storeCreativeResult, storeCreativeVideoResult } from './assets'
 import { creativeSubmissionContext } from './context'
 import { CreativeCoreError } from './errors'
 import { createCreativeJob, creativeJobDto, getAssetForOwner, getJobForOwner, jobAssets } from './repository'
 import { scheduleCreativeDrain } from './worker'
-import { resolveModelCapabilities } from './capabilities'
-import { resolveStudioCredential } from './provider-credentials'
+import { resolveModelCapabilities, resolveVideoModelCapabilities } from './capabilities'
+import { resolveStudioCredential, withStudioCredential } from './provider-credentials'
+import { sub2apiFetch } from '../sub2api'
 import { normalizeGptImageSize } from './provider'
 
 type ParsedSubmission = {
@@ -104,7 +107,7 @@ export async function submitCreativeImageJob(request: Request) {
   const model = String(parsed.input.model || '').trim()
   const prompt = String(parsed.input.prompt || '').trim()
   if (!model || !prompt) throw new CreativeCoreError(400, 'INVALID_CREATIVE_REQUEST', 'Model and prompt are required')
-  if (model.length > 200 || prompt.length > 8000) throw new CreativeCoreError(400, 'CREATIVE_REQUEST_TOO_LARGE', 'Model or prompt exceeds the supported length')
+  if (model.length > 200 || prompt.length > IMAGE_PROMPT_MAX_LENGTH) throw new CreativeCoreError(400, 'CREATIVE_REQUEST_TOO_LARGE', 'Model or prompt exceeds the supported length')
   const providerCredential = await resolveStudioCredential(session, 'image', model)
   const capability = await resolveModelCapabilities(model, 'image')
   if (!capability?.text_to_image) throw new CreativeCoreError(400, 'MODEL_IMAGE_UNSUPPORTED', 'Selected model does not support image generation')
@@ -146,6 +149,61 @@ export async function submitCreativeImageJob(request: Request) {
     inputAssetIds: references.map((asset) => asset.id),
     maskAssetId,
   })
+  scheduleCreativeDrain()
+  return creativeJobDto(job)
+}
+
+export async function prepareCreativeVideoInput(input: Record<string, unknown>, metadata?: unknown) {
+  const model = typeof input.model === 'string' ? input.model.trim() : ''
+  const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
+  if (!model || !prompt) throw new CreativeCoreError(400, 'INVALID_CREATIVE_REQUEST', 'Model and prompt are required')
+  if (model.length > 200 || prompt.length > VIDEO_PROMPT_MAX_LENGTH) throw new CreativeCoreError(400, 'CREATIVE_REQUEST_TOO_LARGE', 'Model or prompt exceeds the supported length')
+  const capabilities = await resolveVideoModelCapabilities(model, metadata)
+  const validated = validateVideoGenerationInput(input, capabilities)
+  const count = Number(input.count ?? input.n ?? 1)
+  if (!Number.isInteger(count) || count < 1 || count > 4) throw new CreativeCoreError(400, 'INVALID_OUTPUT_COUNT', 'Video output count must be between one and four')
+  const parameters: Record<string, unknown> = { count, duration: validated.duration, aspect_ratio: validated.aspect_ratio, video_capabilities: capabilities, reference_image_count: validated.imageUrls.length, has_reference_video: Boolean(validated.videoUrl) }
+  return { model, prompt, parameters, ...validated }
+}
+
+export async function prepareStudioVideoInput(session: Awaited<ReturnType<typeof creativeSubmissionContext>>['session'], input: Record<string, unknown>) {
+  const model = typeof input.model === 'string' ? input.model.trim() : ''
+  if (!model || model.length > 200) throw new CreativeCoreError(400, 'INVALID_MODEL', 'A valid video model is required')
+  return withStudioCredential(session, 'video', model, async (credential) => {
+    const catalog = await sub2apiFetch<unknown>('/v1/models', { apiKey: credential.apiKey, signal: AbortSignal.timeout(15_000) })
+    const entries = (value: unknown, depth = 0): unknown[] => {
+      if (depth > 3) return []
+      if (Array.isArray(value)) return value
+      if (!value || typeof value !== 'object') return []
+      const object = value as Record<string, unknown>
+      return entries(object.data ?? object.models, depth + 1)
+    }
+    const metadata = entries(catalog).find((entry) => entry && typeof entry === 'object' && String((entry as Record<string, unknown>).id ?? (entry as Record<string, unknown>).slug ?? (entry as Record<string, unknown>).model ?? '').toLowerCase() === model.toLowerCase())
+    return { prepared: await prepareCreativeVideoInput(input, metadata), credential }
+  })
+}
+
+export async function submitCreativeVideoJob(request: Request, existingSession?: Parameters<typeof creativeSubmissionContext>[0]) {
+  const { session, owner } = await creativeSubmissionContext(existingSession)
+  const input = await request.json() as Record<string, unknown>
+  const { prepared, credential } = await prepareStudioVideoInput(session, input)
+  const rawKey = input.idempotency_key ?? ('video_' + randomUUID())
+  if (typeof rawKey !== 'string' || !rawKey.trim() || rawKey.length > 200) throw new CreativeCoreError(400, 'INVALID_IDEMPOTENCY_KEY', 'Idempotency key must be between one and 200 characters')
+  const inputAssetIds: string[] = []
+  for (const [index, value] of [...prepared.imageUrls, ...(prepared.videoUrl ? [prepared.videoUrl] : [])].entries()) {
+    const mediaType = index < prepared.imageUrls.length ? 'image' : 'video'
+    const assetId = assetIdFromUrl(value)
+    const asset = assetId ? await getAssetForOwner(owner.id, assetId)
+      : mediaType === 'video' ? await storeCreativeVideoResult(owner.id, value, index, undefined, 'reference')
+      : await storeCreativeResult(owner.id, value, index, 'reference')
+    if (!asset.mime_type.startsWith(mediaType + '/')) throw new CreativeCoreError(400, 'INVALID_VIDEO_REFERENCE', 'Reference media type does not match the requested input')
+    inputAssetIds.push(asset.id)
+  }
+  const parameters = { ...prepared.parameters,
+    provider_credential_id: credential.id || undefined, provider_group_id: credential.groupId || undefined,
+    provider_credential_rotation: credential.rotationVersion, provider_credential_retry_count: 0, provider_credential_rejected_rotation: 0,
+  }
+  const job = await createCreativeJob({ ownerId: owner.id, mode: 'VIDEO', model: prepared.model, prompt: prepared.prompt, parameters, idempotencyKey: rawKey.trim(), inputAssetIds })
   scheduleCreativeDrain()
   return creativeJobDto(job)
 }

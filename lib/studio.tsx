@@ -7,6 +7,7 @@ import type { CreativeCoreConfig } from './creative-types'
 import { LOCAL_MODEL } from './local/model'
 import type { LocalState } from './local/types'
 import type { Me, Model } from './types'
+import { isStudioHistoryOwnerScope } from './local/studio-history'
 
 const INITIAL_LOCAL_STATE: LocalState = {
   status: 'offline',
@@ -18,6 +19,7 @@ const INITIAL_LOCAL_STATE: LocalState = {
 interface StudioState {
   me: Me | null
   connected: boolean
+  ownerScope: string | null
   imageModels: Model[]
   videoModels: Model[]
   textModels: Model[]
@@ -58,6 +60,7 @@ const EMPTY_CORE_CONFIG: CreativeCoreConfig = {
 const StudioCtx = createContext<StudioState>({
   me: null,
   connected: false,
+  ownerScope: null,
   imageModels: FALLBACK_IMAGE,
   videoModels: FALLBACK_VIDEO,
   textModels: [{ slug: 'gpt-4.1-mini', name: 'GPT-4.1 mini', type: 'text', creator: 'OpenAI' }],
@@ -79,16 +82,15 @@ const StudioCtx = createContext<StudioState>({
   refreshLocal: async () => {},
 })
 
-function meFromAuthResponse(data: any): Me | null {
-  const user = data?.user
-  if (!user || user.id === undefined || user.id === null) return null
-  return {
-    id: user.id,
-    email: user.email ?? null,
-    name: user.name ?? user.username ?? null,
-    credits: data.balance ?? user.balance ?? null,
-    currency: 'USD',
-  }
+const AUTH_TRANSITION_KEY = 'cinlan:auth-transition'
+
+function notifyAuthTransition(id: string, phase: 'changing' | 'settled') {
+  try { localStorage.setItem(AUTH_TRANSITION_KEY, JSON.stringify({ id, phase })) } catch { /* Focus revalidation remains available when storage is blocked. */ }
+}
+
+function completeMe(value: Me): Me {
+  if (!isStudioHistoryOwnerScope(value?.history_scope)) throw new Error('Account information is incomplete. Please sign in again.')
+  return value
 }
 
 export function StudioProvider({ children }: { children: ReactNode }) {
@@ -105,13 +107,74 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [catalogAuthoritative, setCatalogAuthoritative] = useState(false)
   const [localState, setLocalState] = useState<LocalState>(INITIAL_LOCAL_STATE)
   const modelRequestId = useRef(0)
+  const configRequestId = useRef(0)
+  const meRequestId = useRef(0)
+  const identityEpoch = useRef(0)
+  const ownerScopeRef = useRef<string | null>(null)
+  const authPending = useRef(false)
+  const authOperationEpoch = useRef<number | null>(null)
+  const remoteAuthPending = useRef(false)
+  const remoteTransitionId = useRef<string | null>(null)
+  const authQueue = useRef<Promise<void>>(Promise.resolve())
+
+  const clearIdentity = useCallback(() => {
+    const epoch = ++identityEpoch.current
+    meRequestId.current += 1
+    modelRequestId.current += 1
+    configRequestId.current += 1
+    ownerScopeRef.current = null
+    setMe(null)
+    setImageModels([])
+    setVideoModels([])
+    setTextModels([])
+    setCatalogAuthoritative(false)
+    setModelsError(false)
+    setModelsErrorMessage('')
+    setModelsReconnectRequired(false)
+    setLoadingModels(false)
+    return epoch
+  }, [])
 
   const refreshMe = useCallback(async () => {
-    try {
-      setMe(await api.me())
-    } catch {
-      setMe(null)
-    }
+    if (authPending.current || remoteAuthPending.current) return
+    const requestId = ++meRequestId.current
+    const epoch = identityEpoch.current
+    let nextMe: Me | null = null
+    try { nextMe = completeMe(await api.me(AbortSignal.timeout(15_000))) } catch { /* Fail closed until a complete identity is available. */ }
+    if (requestId !== meRequestId.current || epoch !== identityEpoch.current || authPending.current || remoteAuthPending.current) return
+    if (ownerScopeRef.current && ownerScopeRef.current !== nextMe?.history_scope) clearIdentity()
+    ownerScopeRef.current = nextMe?.history_scope ?? null
+    setMe(nextMe)
+  }, [clearIdentity])
+
+  const changeAccount = useCallback(<T,>(run: (epoch: number) => Promise<T>): Promise<T> => {
+    const epoch = clearIdentity()
+    const transitionId = crypto.randomUUID()
+    authPending.current = true
+    authOperationEpoch.current = epoch
+    remoteAuthPending.current = false
+    remoteTransitionId.current = null
+    notifyAuthTransition(transitionId, 'changing')
+    // Web Locks serialize cookie changes across tabs; the promise queue covers browsers without them.
+    const operation = authQueue.current.then(async () => {
+      const execute = async () => {
+        if (epoch !== identityEpoch.current) throw new DOMException('Account changed', 'AbortError')
+        return run(epoch)
+      }
+      return navigator.locks?.request ? navigator.locks.request('cinlan-studio-auth-cookie', execute) : execute()
+    }).finally(() => {
+      if (authOperationEpoch.current === epoch) authPending.current = false
+      notifyAuthTransition(transitionId, 'settled')
+    })
+    authQueue.current = operation.then(() => {}, () => {})
+    return operation
+  }, [clearIdentity])
+
+  const acceptAccount = useCallback(async (epoch: number) => {
+    const nextMe = completeMe(await api.me(AbortSignal.timeout(15_000)))
+    if (epoch !== identityEpoch.current) throw new DOMException('Account changed', 'AbortError')
+    ownerScopeRef.current = nextMe.history_scope
+    setMe(nextMe)
   }, [])
 
   const refreshLocal = useCallback(async () => {
@@ -119,10 +182,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshCreativeConfig = useCallback(async () => {
+    const requestId = ++configRequestId.current
+    const epoch = identityEpoch.current
     try {
-      setCreativeCore(await api.creativeConfig())
+      const config = await api.creativeConfig()
+      if (requestId === configRequestId.current && epoch === identityEpoch.current) setCreativeCore(config)
     } finally {
-      setLoadingCreativeConfig(false)
+      if (requestId === configRequestId.current && epoch === identityEpoch.current) setLoadingCreativeConfig(false)
     }
   }, [])
 
@@ -170,6 +236,48 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    const synchronize = async (clear: boolean) => {
+      if (authPending.current || remoteAuthPending.current) return
+      const previous = ownerScopeRef.current
+      if (clear) clearIdentity()
+      await refreshMe()
+      if (clear || ownerScopeRef.current !== previous) void Promise.allSettled([refreshModels(), refreshCreativeConfig()])
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== AUTH_TRANSITION_KEY || !event.newValue) return
+      try {
+        // Ignore an older notification queued before the latest local or remote transition.
+        if (localStorage.getItem(AUTH_TRANSITION_KEY) !== event.newValue) return
+        const message = JSON.parse(event.newValue) as { id?: string; phase?: string }
+        if (typeof message.id !== 'string') return
+        if (message.phase === 'changing') {
+          remoteAuthPending.current = true
+          remoteTransitionId.current = message.id
+          clearIdentity()
+        } else if (message.phase === 'settled') {
+          if (remoteAuthPending.current && remoteTransitionId.current !== message.id) return
+          remoteAuthPending.current = false
+          remoteTransitionId.current = null
+          const settle = () => { void synchronize(true) }
+          if (authPending.current) void authQueue.current.then(settle, settle)
+          else settle()
+        }
+      } catch { /* Ignore malformed notifications and unavailable browser storage. */ }
+    }
+    const onFocus = () => {
+      remoteAuthPending.current = false
+      remoteTransitionId.current = null
+      void synchronize(false)
+    }
+    window.addEventListener('storage', onStorage)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [clearIdentity, refreshCreativeConfig, refreshMe, refreshModels])
+
+  useEffect(() => {
     // No mounted guard: React StrictMode's dev double-invoke would otherwise
     // drop the resolved catalog and leave us on the fallback list.
     let active = true
@@ -185,7 +293,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     return () => { active = false }
   }, [refreshCreativeConfig, refreshMe, refreshModels])
 
-  const connect = useCallback(async (key: string) => {
+  const connect = useCallback((key: string) => changeAccount(async (epoch) => {
     const response = await fetch('/api/v1/auth/key', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -194,17 +302,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     })
     const data = await response.json().catch(() => null)
     if (!response.ok) throw new Error(data?.message || 'Key 无效')
-    try {
-      const nextMe = await api.me()
-      setMe(nextMe)
-      void Promise.allSettled([refreshModels(), refreshCreativeConfig()])
-    } catch (error) {
-      setMe(null)
-      throw error
-    }
-  }, [refreshCreativeConfig, refreshModels])
+    if (epoch !== identityEpoch.current) throw new DOMException('Account changed', 'AbortError')
+    await acceptAccount(epoch)
+    void Promise.allSettled([refreshModels(), refreshCreativeConfig()])
+  }), [acceptAccount, changeAccount, refreshCreativeConfig, refreshModels])
 
-  const login = useCallback(async (email: string, password: string) => {
+  const login = useCallback((email: string, password: string) => changeAccount(async (epoch) => {
     const response = await fetch('/api/v1/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -213,14 +316,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     })
     const data = await response.json().catch(() => null)
     if (!response.ok) throw new Error(data?.message || '登录失败')
+    if (epoch !== identityEpoch.current) throw new DOMException('Account changed', 'AbortError')
     if (data?.requires_2fa) return data
-    const nextMe = meFromAuthResponse(data) ?? await api.me()
-    setMe(nextMe)
+    await acceptAccount(epoch)
     void Promise.allSettled([refreshModels(), refreshCreativeConfig()])
     return data
-  }, [refreshCreativeConfig, refreshModels])
+  }), [acceptAccount, changeAccount, refreshCreativeConfig, refreshModels])
 
-  const login2fa = useCallback(async (tempToken: string, code: string) => {
+  const login2fa = useCallback((tempToken: string, code: string) => changeAccount(async (epoch) => {
     const response = await fetch('/api/v1/auth/login/2fa', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -229,16 +332,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     })
     const data = await response.json().catch(() => null)
     if (!response.ok) throw new Error(data?.message || '二次验证失败')
-    const nextMe = meFromAuthResponse(data) ?? await api.me()
-    setMe(nextMe)
+    if (epoch !== identityEpoch.current) throw new DOMException('Account changed', 'AbortError')
+    await acceptAccount(epoch)
     void Promise.allSettled([refreshModels(), refreshCreativeConfig()])
     return data
-  }, [refreshCreativeConfig, refreshModels])
+  }), [acceptAccount, changeAccount, refreshCreativeConfig, refreshModels])
 
   const disconnect = useCallback(() => {
-    void fetch('/api/v1/auth/logout', { method: 'POST' }).finally(() => Promise.all([refreshModels(), refreshCreativeConfig()]))
-    setMe(null)
-  }, [refreshCreativeConfig, refreshModels])
+    void changeAccount(async (epoch) => {
+      await fetch('/api/v1/auth/logout', { method: 'POST', signal: AbortSignal.timeout(15_000) })
+      if (epoch === identityEpoch.current) await Promise.allSettled([refreshModels(), refreshCreativeConfig()])
+    }).catch(() => {})
+  }, [changeAccount, refreshCreativeConfig, refreshModels])
 
   const allowPreviewFallback = !catalogAuthoritative && (!me || loadingModels)
   const cloudImage = imageModels.length || !allowPreviewFallback ? imageModels : FALLBACK_IMAGE
@@ -256,7 +361,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     <StudioCtx.Provider
       value={{
         me,
-        connected: !!me,
+        connected: !!me && isStudioHistoryOwnerScope(me.history_scope),
+        ownerScope: me?.history_scope ?? null,
         imageModels: resolvedImage,
         videoModels: resolvedVideo,
         textModels: resolvedText,

@@ -62,12 +62,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const res = await fetch(BASE + path, { ...init, headers })
   const data = await res.json().catch(() => null)
+  // A timeout may occur while reading a successful response body, after headers arrived.
+  init?.signal?.throwIfAborted()
   if (!res.ok) {
     const root = data && typeof data === 'object' ? data as Record<string, unknown> : {}
     const nested = root.error && typeof root.error === 'object' ? root.error as Record<string, unknown> : {}
     const message = String(typeof root.error === 'string' ? root.error : nested.message ?? root.message ?? res.statusText)
     const code = typeof (nested.code ?? root.code) === 'string' ? String(nested.code ?? root.code) : undefined
     throw new ApiError(res.status, message, code, Object.keys(nested).length ? nested : root)
+  }
+  if (data === null && res.status !== 204 && res.status !== 205) {
+    throw new ApiError(502, 'API returned an invalid response', 'INVALID_API_RESPONSE')
   }
   return data as T
 }
@@ -131,11 +136,11 @@ export const api = {
     request<{ examples: Example[] }>(
       `/api/v1/examples?model=${encodeURIComponent(model)}&limit=${limit}`
     ),
-  me: () => request<Me>('/api/v1/me'),
+  me: (signal?: AbortSignal) => request<Me>('/api/v1/me', { signal }),
   creativeConfig: () => request<CreativeCoreConfig>('/api/v1/creative/config', { cache: 'no-store' }),
-  creativeJobs: (active = false, page = 1, pageSize = 24) =>
+  creativeJobs: (active = false, page = 1, pageSize = 24, type: 'image' | 'video' | 'all' = 'all', model?: string) =>
     request<{ jobs: CreativeJob[]; pagination: Paginated }>(
-      `/api/v1/creative/jobs?page=${page}&pageSize=${pageSize}${active ? '&active=1' : ''}`,
+      `/api/v1/creative/jobs?page=${page}&pageSize=${pageSize}&type=${type}${active ? '&active=1' : ''}${model ? `&model=${encodeURIComponent(model)}` : ''}`,
       { cache: 'no-store' }
     ),
   creativeJob: (id: string) => request<CreativeJob>(`/api/v1/creative/jobs/${encodeURIComponent(id)}`, { cache: 'no-store' }),
@@ -155,7 +160,12 @@ export const api = {
     request<{ type: 'text'; model: string; prompt: string; result: unknown }>('/api/v1/generate/text', { method: 'POST', body: JSON.stringify(body) }),
   generateTextStream: (body: Record<string, unknown>, signal?: AbortSignal) =>
     streamRequest('/api/v1/generate/text', { method: 'POST', body: JSON.stringify({ ...body, stream: true }), signal }),
-  task: (id: string, type?: 'image' | 'video') => request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}${type ? `?type=${type}` : ''}`),
+  task: (id: string, type?: 'image' | 'video', model?: string, signal = AbortSignal.timeout(30_000)) => {
+    const query = new URLSearchParams()
+    if (type) query.set('type', type)
+    if (model) query.set('model', model)
+    return request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}${query.size ? `?${query}` : ''}`, { signal })
+  },
   generations: (type?: 'image' | 'video' | 'trending', page = 1, pageSize = 24) =>
     request<{ generations: CloudGeneration[]; pagination: Paginated }>(
       `/api/v1/generations?page=${page}&pageSize=${pageSize}${type ? `&type=${type}` : ''}`
@@ -171,12 +181,12 @@ export function creativeEventStreamUrl(id: string, after = 0) {
   return `${BASE}/api/v1/creative/jobs/${encodeURIComponent(id)}/events?stream=1&after=${after}`
 }
 
-/** Presign + direct PUT to R2 (handles large images and videos). Returns the public URL. */
-export async function uploadFile(file: File): Promise<string> {
+/** Upload a reference through the same authenticated API as generation requests. */
+export async function uploadFile(file: File, signal?: AbortSignal): Promise<string> {
   const form = new FormData()
   form.set('file', file)
-  const response = await fetch('/api/v1/upload', { method: 'POST', body: form })
-  const data = await response.json().catch(() => null)
-  if (!response.ok) throw new ApiError(response.status, data?.message || 'Upload failed', data?.code)
-  return String(data.publicUrl || data.url || '')
+  const data = await request<{ publicUrl?: string; url?: string }>('/api/v1/upload', { method: 'POST', body: form, signal })
+  const url = data?.publicUrl || data?.url
+  if (!url) throw new ApiError(502, 'Upload returned no file URL', 'INVALID_UPLOAD_RESPONSE')
+  return url
 }

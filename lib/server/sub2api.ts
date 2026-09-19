@@ -18,6 +18,8 @@ export class Sub2ApiError extends Error {
   status: number
   code?: string
   details?: unknown
+  /** False when resubmitting could duplicate work already accepted upstream. */
+  retryable?: boolean
 
   constructor(status: number, message: string, code?: string, details?: unknown) {
     super(message)
@@ -75,6 +77,38 @@ export function parseEventStream(text: string): unknown {
   return { ...objects.reduce<Record<string, unknown>>((merged, event) => ({ ...merged, ...event }), {}), events }
 }
 
+export interface UpstreamResponseFailure { message: string; code?: string; status?: number }
+
+/** Explicit API failures only: a successful response may also contain a message. */
+export function upstreamResponseFailure(payload: unknown): UpstreamResponseFailure | undefined {
+  let remaining = 256
+  function visit(value: unknown, depth = 0): UpstreamResponseFailure | undefined {
+    if (depth > 8 || --remaining < 0 || !value || typeof value !== 'object') return undefined
+    if (Array.isArray(value)) {
+      for (const item of value) { const found = visit(item, depth + 1); if (found) return found }
+      return undefined
+    }
+    const item = value as Record<string, unknown>
+    const error = item.error && typeof item.error === 'object' ? item.error as Record<string, unknown> : undefined
+    const failedEnvelope = typeof item.code === 'number' && ![0, 200].includes(item.code) && 'data' in item && typeof item.message === 'string'
+    if (failedEnvelope) {
+      const nested = visit(item.data, depth + 1)
+      if (nested) return { ...nested, status: nested.status ?? (Number(item.code) >= 400 && Number(item.code) <= 599 ? Number(item.code) : undefined) }
+    }
+    if (item.error || failedEnvelope || /^(failed|error|cancelled|canceled|expired)$/i.test(String(item.status ?? '')) || /(?:^|[._])(error|failed)$/i.test(String(item.type ?? ''))) {
+      const status = Number(error?.status ?? error?.status_code ?? item.upstream_status_code ?? item.status_code ?? (typeof item.status === 'number' ? item.status : item.code))
+      const message = typeof item.error === 'string' ? item.error : error?.message ?? error?.detail ?? item.message ?? item.detail ?? error?.code ?? 'Upstream request failed'
+      const code = error?.code ?? item.code
+      return { message: String(message).slice(0, 4000), code: typeof code === 'string' ? code : undefined, status: Number.isInteger(status) && status >= 400 && status <= 599 ? status : undefined }
+    }
+    for (const key of ['data', 'result', 'response', 'task', 'job', 'events']) {
+      const found = visit(item[key], depth + 1)
+      if (found) return found
+    }
+  }
+  return visit(payload)
+}
+
 export async function sub2apiFetch<T>(
   path: string,
   init: RequestInit & { accessToken?: string; apiKey?: string } = {}
@@ -121,22 +155,24 @@ export async function sub2apiFetch<T>(
     const errorValue = envelope && typeof envelope === 'object' ? envelope.error : undefined
     const errorObject = errorValue && typeof errorValue === 'object' ? errorValue as Record<string, unknown> : null
     const statusText = response.statusText?.trim()
+    const failure = upstreamResponseFailure(payload)
     const rawMessage = String(
-      typeof errorValue === 'string' ? errorValue
+      failure?.message ?? (typeof errorValue === 'string' ? errorValue
       : errorObject?.message
       ?? envelope?.message
+      ?? (typeof payload === 'string' && payload.trim() ? payload.trim() : undefined)
       ?? (statusText && statusText !== '<none>' ? statusText : undefined)
-      ?? `Sub2API request failed with HTTP ${response.status}`
-    )
+      ?? `Sub2API request failed with HTTP ${response.status}`)
+    ).slice(0, 4000)
     const message = response.status >= 500 && /bad gateway|<html|nginx|cloudflare/i.test(rawMessage)
       ? 'Sub2API upstream request failed'
       : rawMessage
-    const code = typeof errorObject?.code === 'string' ? errorObject.code : typeof (envelope as Record<string, unknown>)?.code === 'string' ? String((envelope as Record<string, unknown>).code) : `UPSTREAM_HTTP_${response.status}`
+    const code = failure?.code ?? (typeof errorObject?.code === 'string' ? errorObject.code : typeof (envelope as Record<string, unknown>)?.code === 'string' ? String((envelope as Record<string, unknown>).code) : `UPSTREAM_HTTP_${response.status}`)
     throw new Sub2ApiError(response.status, message, code, payload)
   }
 
   const envelope = payload as Envelope<T> | null
-  if (envelope && typeof envelope === 'object' && typeof envelope.code === 'number' && envelope.data !== undefined) {
+  if (envelope && typeof envelope === 'object' && typeof envelope.code === 'number' && envelope.data !== undefined && !upstreamResponseFailure(envelope)) {
     return envelope.data as T
   }
   return payload as T
@@ -193,6 +229,7 @@ export async function sub2apiStream(
     typeof errorValue === 'string' ? errorValue
     : errorObject?.message
     ?? envelope.message
+    ?? (typeof payload === 'string' && payload.trim() ? payload.trim() : undefined)
     ?? (statusText && statusText !== '<none>' ? statusText : undefined)
     ?? `Sub2API request failed with HTTP ${response.status}`
   )

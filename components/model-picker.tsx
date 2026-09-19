@@ -1,11 +1,23 @@
 'use client'
 
+import { useEffect, useMemo, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
 import { creditRate } from '@/lib/catalog'
 import { isLocalModel } from '@/lib/local/model'
 import { useStudio } from '@/lib/studio'
 import { ModelThumb } from './model-visual'
 import type { Model } from '@/lib/types'
+
+/** Search names, exact provider IDs, and creators across the full supplied catalog. */
+export function filterPickerModels(models: Model[], query: string) {
+  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return models
+  return models.filter((model) => {
+    const haystack = [model.name, model.slug, model.creator].join(' ').toLocaleLowerCase()
+    const compact = haystack.replace(/[\s_-]+/g, '')
+    return terms.every((term) => haystack.includes(term) || compact.includes(term.replace(/[\s_-]+/g, '')))
+  })
+}
 
 export function ModelPicker({
   open,
@@ -22,6 +34,9 @@ export function ModelPicker({
 }) {
   const { t } = useI18n()
   const { localState } = useStudio()
+  const [query, setQuery] = useState('')
+  useEffect(() => { if (open) setQuery('') }, [open])
+  const filtered = useMemo(() => filterPickerModels(models, query), [models, query])
   if (!open) return null
 
   return (
@@ -29,8 +44,10 @@ export function ModelPicker({
       <div className="absolute inset-0 bg-neutral-900/40 dark:bg-black/60 backdrop-blur-sm" onClick={onClose} />
       <div className="relative w-full max-w-3xl max-h-[80vh] overflow-y-auto rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-5 shadow-2xl fade-up">
         <h2 className="mb-4 text-base font-bold tracking-tight">{t.modelPicker.title}</h2>
+        <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t.hub.search} aria-label={t.hub.search} className="mb-4 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-2.5 text-sm outline-none focus:border-neutral-400 dark:border-neutral-700 dark:bg-neutral-950 dark:focus:border-neutral-500" />
+        {filtered.length === 0 && <p role="status" className="py-8 text-center text-sm text-neutral-500">{t.hub.empty}</p>}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          {models.map((m) => {
+          {filtered.map((m) => {
             const soon = m.is_coming_soon
             const r = creditRate(m)
             const active = m.slug === current

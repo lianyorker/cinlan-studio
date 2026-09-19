@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { CreativeAnalysisMode, CreativeJobStatus } from '@/lib/creative-types'
-import { getImageTask } from '../generation'
+import { getImageTask, getVideoTask } from '../generation'
 import { Sub2ApiError } from '../sub2api'
-import { creativeAssetBytes, storeCreativeResult } from './assets'
+import { creativeAssetBytes, storeCreativeResult, storeCreativeVideoResult } from './assets'
+import { requestProviderVideo } from './video-provider'
+import { validateStoredVideoInput } from './video-input'
 import { CreativeCoreError } from './errors'
 import { openCreativeCredential } from './identity'
 import { compileCreativePrompt, createCreativePlan } from './planner'
@@ -36,6 +38,8 @@ declare global {
 }
 
 const MAX_PROVIDER_POLLS = 240
+const MAX_VIDEO_PROVIDER_POLLS = 1440
+const providerPollLimit = (job: JobRecord) => (job.mode === 'VIDEO' ? MAX_VIDEO_PROVIDER_POLLS : MAX_PROVIDER_POLLS) * requestedOutputCount(job)
 
 function noCompatibleAccounts(error: unknown) {
   return error instanceof Sub2ApiError
@@ -58,9 +62,10 @@ export function abortInProcessCreativeJob(jobId: string) {
   return creativeControllers().get(jobId)?.abort()
 }
 
-function retryable(error: unknown) {
+export function shouldRetryCreativeError(error: unknown) {
   if (noCompatibleAccounts(error) || insufficientBalance(error)) return false
-  if (error instanceof Sub2ApiError) return error.status === 408 || error.status === 409 || error.status === 429 || error.status >= 500
+  if (error instanceof Sub2ApiError) return error.retryable !== false && (error.status === 408 || error.status === 409 || error.status === 429 || error.status >= 500)
+  if (error instanceof CreativeCoreError) return error.code === 'PROVIDER_RESULT_DOWNLOAD_FAILED'
   return error instanceof TypeError || (error instanceof DOMException && (error.name === 'AbortError' || error.name === 'TimeoutError'))
 }
 
@@ -72,8 +77,8 @@ function errorDetails(error: unknown) {
   return { code: 'CREATIVE_JOB_FAILED', message: error instanceof Error ? error.message : 'Creative job failed' }
 }
 
-async function providerReferences(jobId: string) {
-  const assets = await jobAssets(jobId)
+async function providerReferences(jobId: string, snapshot?: Awaited<ReturnType<typeof jobAssets>>) {
+  const assets = snapshot ?? await jobAssets(jobId)
   const references: ProviderReference[] = []
   for (const asset of assets) {
     if (asset.role !== 'input' && asset.role !== 'mask') continue
@@ -115,7 +120,7 @@ async function finalizeResults(job: JobRecord, outputAssets: Awaited<ReturnType<
   const minimumEdge = requestedSize
     ? Math.max(Number(requestedSize[1]), Number(requestedSize[2]))
     : resolution === '4K' ? 3840 : resolution === '2K' ? 2048 : resolution === '1K' ? 1024 : 0
-  const undersized = minimumEdge > 0 && outputAssets.some((asset) => Math.max(asset.width || 0, asset.height || 0) > 0 && Math.max(asset.width || 0, asset.height || 0) < minimumEdge)
+  const undersized = job.mode !== 'VIDEO' && minimumEdge > 0 && outputAssets.some((asset) => Math.max(asset.width || 0, asset.height || 0) > 0 && Math.max(asset.width || 0, asset.height || 0) < minimumEdge)
   const count = Math.min(4, Math.max(1, Number(job.parameters.count || 1)))
   const partial = outputAssets.length < count || undersized
 
@@ -132,6 +137,7 @@ async function finalizeResults(job: JobRecord, outputAssets: Awaited<ReturnType<
     messageKey: partial ? 'creative.activity.partial' : 'creative.activity.completed',
     eventPayload: { result_count: outputAssets.length, requested_count: count, resolution_warning: undersized, ...(recovered ? { recovered: true } : {}) },
     resultCount: outputAssets.length,
+    parameters: job.mode === 'VIDEO' ? { provider_result_urls: [], provider_result_offset: outputAssets.length } : undefined,
     completed: true,
   })
 }
@@ -317,6 +323,90 @@ async function pollJob(job: JobRecord, apiKey: string, signal: AbortSignal) {
   )
 }
 
+async function persistVideoResults(job: JobRecord, signal: AbortSignal) {
+  const expected = requestedOutputCount(job)
+  const urls = Array.isArray(job.parameters.provider_result_urls) ? job.parameters.provider_result_urls.filter((url): url is string => typeof url === 'string') : []
+  const offset = Number(job.parameters.provider_result_offset || 0)
+  if (!urls.length) throw new CreativeCoreError(502, 'EMPTY_PROVIDER_RESULT', 'Video provider completed without a video')
+  for (let index = 0; index < urls.length && offset + index < expected; index += 1) {
+    if (await finishCancellation(job.id, true)) return
+    const ordinal = offset + index
+    const existing = await jobAssets(job.id, 'output')
+    if (existing.some((asset) => asset.ordinal === ordinal)) continue
+    const asset = await storeCreativeVideoResult(job.owner_id, urls[index], ordinal, signal)
+    if (await finishCancellation(job.id, true)) return
+    await attachJobAsset(job.id, asset.id, 'output', ordinal)
+  }
+  const outputs = await jobAssets(job.id, 'output')
+  if (outputs.length >= expected) { await finalizeResults(job, outputs); return }
+  await transitionCreativeJob(job.id, {
+    status: 'QUEUED', messageKey: 'creative.activity.queued', phase: 'queued', nextRunAt: new Date(),
+    providerTaskId: null, parameters: { provider_result_urls: [], provider_result_offset: outputs.length }, resultCount: outputs.length,
+  })
+}
+
+async function recordVideoResults(job: JobRecord, urls: string[], signal: AbortSignal) {
+  const outputs = await jobAssets(job.id, 'output')
+  const validating = await transitionCreativeJob(job.id, {
+    status: 'VALIDATING', phase: 'validating', messageKey: 'creative.activity.validating', releaseLease: false,
+    parameters: { provider_result_urls: urls, provider_result_offset: outputs.length },
+  })
+  await persistVideoResults(validating, signal)
+}
+
+async function processVideoJob(job: JobRecord, apiKey: string, signal: AbortSignal) {
+  const outputs = await jobAssets(job.id, 'output')
+  if (outputs.length >= requestedOutputCount(job)) { await finalizeResults(job, outputs, true); return }
+  const savedUrls = job.parameters.provider_result_urls
+  if (Array.isArray(savedUrls) && savedUrls.length) {
+    const validating = await transitionCreativeJob(job.id, { status: 'VALIDATING', attemptDelta: 1, releaseLease: false })
+    await persistVideoResults(validating, signal)
+    return
+  }
+  if (job.provider_task_id) {
+    const task = await getVideoTask(job.provider_task_id, apiKey, AbortSignal.any([signal, AbortSignal.timeout(30_000)]))
+    if (await finishCancellation(job.id, true)) return
+    if (['IN_PROGRESS', 'PENDING', 'IN_QUEUE'].includes(task.status)) {
+      if (job.poll_count + 1 >= providerPollLimit(job)) {
+        await transitionCreativeJob(job.id, { status: 'EXPIRED', phase: 'expired', messageKey: 'creative.activity.expired', errorCode: 'CREATIVE_JOB_EXPIRED', errorMessage: 'Video provider did not complete before the polling limit', completed: true })
+      } else {
+        await transitionCreativeJob(job.id, { status: 'RUNNING', pollDelta: 1, nextRunAt: new Date(Date.now() + 2500) })
+      }
+      return
+    }
+    if (task.status === 'CANCELLED' || task.status === 'EXPIRED') {
+      await transitionCreativeJob(job.id, { status: task.status, phase: task.status.toLowerCase(), messageKey: task.status === 'CANCELLED' ? 'creative.activity.cancelled' : 'creative.activity.expired', completed: true })
+      return
+    }
+    if (task.status === 'FAILED') throw new CreativeCoreError(502, 'PROVIDER_TASK_FAILED', task.error || 'Video provider task failed')
+    await recordVideoResults(job, task.result_urls?.length ? task.result_urls : task.result_url ? [task.result_url] : [], signal)
+    return
+  }
+  const inputAssets = await jobAssets(job.id)
+  const validated = validateStoredVideoInput(job.parameters, inputAssets)
+  await transitionCreativeJob(job.id, { status: 'QUEUED', attemptDelta: 1, releaseLease: false })
+  const references = await providerReferences(job.id, inputAssets)
+  const urlFor = (reference: ProviderReference) => 'data:' + reference.mime + ';base64,' + Buffer.from(reference.bytes).toString('base64')
+  if (await finishCancellation(job.id)) return
+  const result = await requestProviderVideo({
+    apiKey, model: job.model, prompt: job.prompt_original, parameters: { duration: validated.duration, aspect_ratio: validated.aspect_ratio, count: 1 },
+    imageUrls: references.filter((reference) => reference.mime.startsWith('image/')).map(urlFor),
+    videoUrl: references.filter((reference) => reference.mime.startsWith('video/')).map(urlFor)[0],
+    idempotencyKey: requestedOutputCount(job) > 1 ? job.idempotency_key + '-' + (outputs.length + 1) : job.idempotency_key,
+    signal,
+  })
+  if (await finishCancellation(job.id, true)) return
+  if (result.status === 'COMPLETED') {
+    if (result.id) await transitionCreativeJob(job.id, { status: 'VALIDATING', providerTaskId: result.id, releaseLease: false })
+    await recordVideoResults(job, result.result_urls, signal)
+    return
+  }
+  await transitionCreativeJob(job.id, {
+    status: 'RUNNING', providerTaskId: result.id, nextRunAt: new Date(Date.now() + 2500),
+    phase: 'generating', messageKey: 'creative.activity.generating',
+  })
+}
+
 async function workerCredential(job: JobRecord): Promise<StudioProviderCredential> {
   const credentialId = typeof job.parameters.provider_credential_id === 'string'
     ? job.parameters.provider_credential_id
@@ -362,7 +452,7 @@ async function failOrRetry(job: JobRecord, error: unknown) {
   const details = errorDetails(error)
   const current = await getJobInternal(job.id)
   const expectedCount = requestedOutputCount(current)
-  if (retryable(error) && current.status === 'RUNNING' && current.poll_count < MAX_PROVIDER_POLLS * expectedCount) {
+  if (shouldRetryCreativeError(error) && current.status === 'RUNNING' && current.poll_count < providerPollLimit(current)) {
     await transitionCreativeJob(job.id, {
       status: 'RUNNING',
       messageKey: 'creative.activity.poll_retrying',
@@ -373,7 +463,7 @@ async function failOrRetry(job: JobRecord, error: unknown) {
     })
     return
   }
-  if (current.status === 'RUNNING' && current.poll_count >= MAX_PROVIDER_POLLS * expectedCount) {
+  if (current.status === 'RUNNING' && current.poll_count >= providerPollLimit(current)) {
     await transitionCreativeJob(job.id, {
       status: 'EXPIRED',
       messageKey: 'creative.activity.expired',
@@ -384,7 +474,7 @@ async function failOrRetry(job: JobRecord, error: unknown) {
     })
     return
   }
-  if (retryable(error) && current.attempt_count < current.max_attempts * expectedCount && current.status !== 'RUNNING') {
+  if (shouldRetryCreativeError(error) && current.attempt_count < current.max_attempts * expectedCount && current.status !== 'RUNNING') {
     const delay = Math.min(30_000, 1000 * 2 ** Math.max(0, current.attempt_count - 1))
     await transitionCreativeJob(job.id, {
       status: 'QUEUED',
@@ -434,7 +524,8 @@ export async function processCreativeJob(job: JobRecord) {
     }
     const credential = await workerCredential(job)
     try {
-      if (job.status === 'RUNNING') await pollJob(job, credential.apiKey, controller.signal)
+      if (job.mode === 'VIDEO') await processVideoJob(job, credential.apiKey, controller.signal)
+      else if (job.status === 'RUNNING') await pollJob(job, credential.apiKey, controller.signal)
       else if (job.status === 'VALIDATING') await resumeValidation(job, credential.apiKey, controller.signal)
       else await submitJob(job, credential.apiKey, controller.signal)
     } catch (error) {

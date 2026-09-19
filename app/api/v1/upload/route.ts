@@ -24,13 +24,14 @@ export async function POST(request: Request) {
     if (file.size <= 0 || file.size > max) return NextResponse.json({ message: '文件大小超出限制' }, { status: 413 })
     const bytes = Buffer.from(await file.arrayBuffer())
 
-    if (creativeCoreConfigured() && file.type.startsWith('image/')) {
+    if (creativeCoreConfigured()) {
       const { owner } = await creativeSubmissionContext(session)
       const asset = await storeCreativeAsset({
         ownerId: owner.id,
         kind: 'reference',
         bytes,
         mime: file.type,
+        mediaType: file.type.startsWith('video/') ? 'video' : 'image',
         originalName: file.name,
       })
       return NextResponse.json({

@@ -11,6 +11,7 @@ import { CreativeCoreError } from './errors'
 import { createAssetRecord, findAssetByHash, getAssetInternal, type AssetRecord } from './repository'
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_VIDEO_BYTES = 200 * 1024 * 1024
 const THUMBNAIL_QUALITY = 80
 const THUMBNAIL_VERSION = 1
 export const CREATIVE_THUMBNAIL_WIDTHS = [128, 256, 480, 768, 1024] as const
@@ -29,6 +30,8 @@ const MIME_EXTENSIONS: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
 }
 
 function validatedMime(bytes: Uint8Array, claimed: string) {
@@ -39,6 +42,22 @@ function validatedMime(bytes: Uint8Array, claimed: string) {
   if (!detected) throw new CreativeCoreError(400, 'INVALID_IMAGE_ASSET', 'Only valid PNG, JPEG, and WebP images are supported')
   if (MIME_EXTENSIONS[claimed] && claimed !== detected) throw new CreativeCoreError(400, 'IMAGE_MIME_MISMATCH', 'Image content does not match its MIME type')
   return detected
+}
+
+export function validatedVideoMime(bytes: Uint8Array, claimed = '') {
+  const buffer = Buffer.from(bytes)
+  let mime = ''
+  if (buffer.length >= 16 && buffer.toString('ascii', 4, 8) === 'ftyp') {
+    const size = Math.min(buffer.readUInt32BE(0), buffer.length, 256)
+    const brands = [buffer.toString('ascii', 8, 12)]
+    for (let offset = 16; offset + 4 <= size; offset += 4) brands.push(buffer.toString('ascii', offset, offset + 4))
+    if (brands.some((brand) => ['isom', 'iso2', 'iso5', 'iso6', 'mp41', 'mp42', 'avc1', 'dash', 'M4V '].includes(brand))
+      && !brands.some((brand) => ['avif', 'avis', 'heic', 'heix', 'mif1'].includes(brand))) mime = 'video/mp4'
+  }
+  if (buffer.length > 8 && buffer.readUInt32BE(0) === 0x1a45dfa3 && buffer.subarray(0, 4096).includes(Buffer.from('webm'))) mime = 'video/webm'
+  if (!mime) throw new CreativeCoreError(400, 'INVALID_VIDEO_ASSET', 'Only valid MP4 and WebM videos are supported')
+  if (claimed.startsWith('video/') && claimed !== mime) throw new CreativeCoreError(400, 'VIDEO_MIME_MISMATCH', 'Video content does not match its MIME type')
+  return mime
 }
 
 function imageDimensions(bytes: Uint8Array, mime: string) {
@@ -176,6 +195,7 @@ async function createThumbnail(asset: AssetRecord, width: CreativeThumbnailWidth
 }
 
 export async function creativeAssetThumbnail(asset: AssetRecord, width: CreativeThumbnailWidth): Promise<CreativeAssetRepresentation> {
+  if (!asset.mime_type.startsWith('image/')) throw new CreativeCoreError(400, 'THUMBNAIL_UNSUPPORTED', 'Thumbnails require an image asset')
   const target = thumbnailCachePath(asset, width)
   let request = thumbnailRequests.get(target)
   if (!request) {
@@ -198,8 +218,8 @@ export async function creativeAssetThumbnail(asset: AssetRecord, width: Creative
   }
 }
 
-export function creativeAssetStream(representation: CreativeAssetRepresentation) {
-  return Readable.toWeb(createReadStream(representation.path)) as ReadableStream<Uint8Array>
+export function creativeAssetStream(representation: CreativeAssetRepresentation, range?: { start: number; end: number }) {
+  return Readable.toWeb(createReadStream(representation.path, range)) as ReadableStream<Uint8Array>
 }
 
 export async function storeCreativeAsset(input: {
@@ -208,9 +228,13 @@ export async function storeCreativeAsset(input: {
   bytes: Uint8Array
   mime: string
   originalName?: string | null
+  mediaType?: 'image' | 'video'
 }) {
-  if (!input.bytes.length || input.bytes.length > MAX_IMAGE_BYTES) throw new CreativeCoreError(413, 'INVALID_ASSET_SIZE', 'Creative image must be between 1 byte and 20 MB')
-  const mime = validatedMime(input.bytes, input.mime.toLowerCase().replace('image/jpg', 'image/jpeg'))
+  const maxBytes = input.mediaType === 'video' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES
+  if (!input.bytes.length || input.bytes.length > maxBytes) throw new CreativeCoreError(413, 'INVALID_ASSET_SIZE', `Creative asset must be between 1 byte and ${maxBytes / 1024 / 1024} MB`)
+  const mime = input.mediaType === 'video'
+    ? validatedVideoMime(input.bytes, input.mime)
+    : validatedMime(input.bytes, input.mime.toLowerCase().replace('image/jpg', 'image/jpeg'))
   const sha256 = createHash('sha256').update(input.bytes).digest('hex')
   const existing = await findAssetByHash(input.ownerId, sha256, input.kind)
   if (existing) return existing
@@ -223,7 +247,7 @@ export async function storeCreativeAsset(input: {
   const temporary = `${target}.${randomUUID()}.tmp`
   await writeFile(temporary, input.bytes, { flag: 'wx' })
   await rename(temporary, target)
-  const dimensions = imageDimensions(input.bytes, mime)
+  const dimensions = mime.startsWith('video/') ? { width: null, height: null } : imageDimensions(input.bytes, mime)
   try {
     return await createAssetRecord({
       id,
@@ -302,14 +326,14 @@ async function assertPublicResultUrl(url: URL) {
   }
 }
 
-async function fetchCreativeResult(initialUrl: URL) {
+async function fetchCreativeResult(initialUrl: URL, signal?: AbortSignal) {
   let url = initialUrl
   for (let redirects = 0; redirects <= 5; redirects += 1) {
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname) && process.env.NODE_ENV !== 'production')) {
       throw new CreativeCoreError(502, 'INVALID_PROVIDER_RESULT', 'Image provider returned an unsupported result URL')
     }
     if (process.env.NODE_ENV === 'production' || !['127.0.0.1', 'localhost'].includes(url.hostname)) await assertPublicResultUrl(url)
-    const response = await fetch(url, { signal: AbortSignal.timeout(60_000), redirect: 'manual' })
+    const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(60_000), redirect: 'manual' })
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location')
       if (!location) throw new CreativeCoreError(502, 'INVALID_PROVIDER_REDIRECT', 'Image provider returned a redirect without a location')
@@ -322,9 +346,9 @@ async function fetchCreativeResult(initialUrl: URL) {
   throw new CreativeCoreError(502, 'TOO_MANY_PROVIDER_REDIRECTS', 'Image provider returned too many redirects')
 }
 
-async function limitedResponseBytes(response: Response) {
+async function limitedResponseBytes(response: Response, maxBytes = MAX_IMAGE_BYTES) {
   const length = Number(response.headers.get('content-length') || 0)
-  if (length > MAX_IMAGE_BYTES) throw new CreativeCoreError(502, 'PROVIDER_RESULT_TOO_LARGE', 'Image provider result exceeded 20 MB')
+  if (length > maxBytes) throw new CreativeCoreError(502, 'PROVIDER_RESULT_TOO_LARGE', `Provider result exceeded ${maxBytes / 1024 / 1024} MB`)
   if (!response.body) throw new CreativeCoreError(502, 'EMPTY_PROVIDER_RESULT', 'Image provider returned an empty result')
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
@@ -333,18 +357,18 @@ async function limitedResponseBytes(response: Response) {
     const { value, done } = await reader.read()
     if (done) break
     total += value.byteLength
-    if (total > MAX_IMAGE_BYTES) {
+    if (total > maxBytes) {
       await reader.cancel().catch(() => {})
-      throw new CreativeCoreError(502, 'PROVIDER_RESULT_TOO_LARGE', 'Image provider result exceeded 20 MB')
+      throw new CreativeCoreError(502, 'PROVIDER_RESULT_TOO_LARGE', `Provider result exceeded ${maxBytes / 1024 / 1024} MB`)
     }
     chunks.push(value)
   }
   return new Uint8Array(Buffer.concat(chunks, total))
 }
 
-export async function storeCreativeResult(ownerId: string, value: string, index: number) {
+export async function storeCreativeResult(ownerId: string, value: string, index: number, kind: 'result' | 'reference' = 'result') {
   const data = parseDataImage(value)
-  if (data) return storeCreativeAsset({ ownerId, kind: 'result', bytes: data.bytes, mime: data.mime, originalName: `result-${index + 1}` })
+  if (data) return storeCreativeAsset({ ownerId, kind, bytes: data.bytes, mime: data.mime, originalName: `result-${index + 1}` })
 
   let url: URL
   try {
@@ -357,9 +381,33 @@ export async function storeCreativeResult(ownerId: string, value: string, index:
   const bytes = await limitedResponseBytes(response)
   return storeCreativeAsset({
     ownerId,
-    kind: 'result',
+    kind,
     bytes,
     mime: response.headers.get('content-type')?.split(';', 1)[0] || 'application/octet-stream',
     originalName: `result-${index + 1}`,
   })
+}
+
+export async function storeCreativeVideoResult(ownerId: string, value: string, index: number, signal?: AbortSignal, kind: 'result' | 'reference' = 'result') {
+  const data = /^data:(video\/(?:mp4|webm));base64,([a-z0-9+/=]+)$/i.exec(value)
+  if (data) {
+    if (data[2].length > Math.ceil(MAX_VIDEO_BYTES * 4 / 3) + 4) throw new CreativeCoreError(413, 'INVALID_ASSET_SIZE', 'Video asset exceeds 200 MB')
+    return storeCreativeAsset({ ownerId, kind, bytes: Buffer.from(data[2], 'base64'), mime: data[1].toLowerCase(), originalName: 'video-' + (index + 1), mediaType: 'video' })
+  }
+  let url: URL
+  try { url = new URL(value) } catch { throw new CreativeCoreError(502, 'INVALID_PROVIDER_RESULT', 'Video provider returned an invalid result URL') }
+  const response = await fetchCreativeResult(url, signal)
+  if (!response.ok) throw new CreativeCoreError(502, 'PROVIDER_RESULT_DOWNLOAD_FAILED', 'Video result download failed with HTTP ' + response.status)
+  const bytes = await limitedResponseBytes(response, MAX_VIDEO_BYTES)
+  return storeCreativeAsset({ ownerId, kind, bytes, mime: response.headers.get('content-type')?.split(';', 1)[0] || 'application/octet-stream', originalName: 'video-' + (index + 1), mediaType: 'video' })
+}
+
+export function creativeAssetByteRange(value: string, byteSize: number) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(value.trim())
+  if (!match || (!match[1] && !match[2])) throw new CreativeCoreError(416, 'INVALID_BYTE_RANGE', 'Requested byte range is not satisfiable')
+  const suffix = !match[1]
+  const start = suffix ? Math.max(0, byteSize - Number(match[2])) : Number(match[1])
+  const end = suffix || !match[2] ? byteSize - 1 : Math.min(byteSize - 1, Number(match[2]))
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= byteSize || end < start || (suffix && Number(match[2]) <= 0)) throw new CreativeCoreError(416, 'INVALID_BYTE_RANGE', 'Requested byte range is not satisfiable')
+  return { start, end }
 }

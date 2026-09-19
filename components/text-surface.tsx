@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
 import type { Dict } from '@/lib/i18n/en'
 import { api, ApiError } from '@/lib/api'
@@ -8,11 +8,11 @@ import { copyToClipboard } from '@/lib/clipboard'
 import { saveStudioHistory } from '@/lib/local/studio-history'
 import { useStudio } from '@/lib/studio'
 import type { Model } from '@/lib/types'
-import { IconArrowUp, IconChevronDown, IconCopy, IconSparkle } from './icons'
+import { IconArrowUp, IconChevronDown, IconCopy, IconSparkle, IconX } from './icons'
 import { MarkdownContent } from './markdown-content'
 import { ModelLogo } from './model-visual'
 import { ComposerSelect } from './composer-select'
-import { appendTextDelta, errorMessageFromPayload, parseJsonData, takeSseFrames, textDeltaFromPayload } from '@/lib/text-stream'
+import { readTextStream, TextStreamError } from '@/lib/text-stream'
 
 interface ReasoningField {
   type: string
@@ -21,9 +21,16 @@ interface ReasoningField {
 }
 
 
-export function TextSurface({ model, onOpenPicker, onNeedConnect }: { model: Model; onOpenPicker: () => void; onNeedConnect: () => void }) {
+type TextSurfaceProps = { model: Model; onOpenPicker: () => void; onNeedConnect: () => void }
+
+export function TextSurface(props: TextSurfaceProps) {
+  const { ownerScope } = useStudio()
+  return <AccountTextSurface key={ownerScope ?? 'signed-out'} {...props} />
+}
+
+function AccountTextSurface({ model, onOpenPicker, onNeedConnect }: TextSurfaceProps) {
   const { t } = useI18n()
-  const { connected, refreshMe } = useStudio()
+  const { connected, refreshMe, ownerScope } = useStudio()
   const reasoningField = useMemo(() => {
     const fields = (model.form_config?.fields as ReasoningField[] | undefined) ?? []
     return fields.find((field) => field.type === 'reasoning_effort')
@@ -43,7 +50,7 @@ export function TextSurface({ model, onOpenPicker, onNeedConnect }: { model: Mod
     setReasoningEffort(preferred ?? '')
   }, [model.slug, reasoningField?.default, reasoningOptions.join('|')])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     requestSequence.current += 1
     abortRef.current?.abort()
     abortRef.current = null
@@ -58,11 +65,20 @@ export function TextSurface({ model, onOpenPicker, onNeedConnect }: { model: Mod
     }
   }, [model.slug])
 
-  async function generate() {
-    const value = prompt.trim()
-    if (!value || busy) return
-    if (!connected) return onNeedConnect()
+  function cancelGeneration() {
+    requestSequence.current += 1
     abortRef.current?.abort()
+    abortRef.current = null
+    setBusy(false)
+    setError('')
+  }
+
+  async function generate() {
+    const draft = prompt
+    const value = draft.trim()
+    if (!value || abortRef.current) return
+    if (!connected || !ownerScope) return onNeedConnect()
+    const submittedOwnerScope = ownerScope
     const controller = new AbortController()
     abortRef.current = controller
     const sequence = ++requestSequence.current
@@ -70,71 +86,33 @@ export function TextSurface({ model, onOpenPicker, onNeedConnect }: { model: Mod
     setError('')
     setResult('')
     setCopied(false)
-    setPrompt('')
-    let accumulated = ''
-    let streamError = ''
-    let finalPayload: unknown
-    const applyPayload = (payload: unknown) => {
-      if (sequence !== requestSequence.current) return
-      const message = errorMessageFromPayload(payload)
-      if (message) {
-        streamError = message
-        setError(message)
-        return
-      }
-      const chunk = textDeltaFromPayload(payload)
-      if (!chunk) return
-      // Providers can mix token deltas with a final full-message snapshot.
-      // Merge both forms without duplicating the already rendered prefix.
-      const next = appendTextDelta(accumulated, chunk)
-      if (next === accumulated) return
-      accumulated = next
-      setResult(accumulated)
-    }
     try {
       const response = await api.generateTextStream({
         model: model.slug,
         prompt: value,
         ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       }, controller.signal)
-      if (!response.body) throw new Error('文字服务没有返回可读取的流')
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      try {
-        while (true) {
-          const { value: bytes, done } = await reader.read()
-          if (bytes) buffer += decoder.decode(bytes, { stream: !done })
-          if (done) buffer += decoder.decode()
-          const parsed = takeSseFrames(buffer, done)
-          buffer = parsed.remainder
-          for (const frame of parsed.frames) {
-            if (frame.data === '[DONE]') continue
-            const payload = parseJsonData(frame.data)
-            finalPayload = payload
-            applyPayload(payload)
-          }
-          if (done) break
-        }
-      } finally {
-        reader.releaseLock()
+      if (controller.signal.aborted || sequence !== requestSequence.current) {
+        await response.body?.cancel().catch(() => {})
+        return
       }
-      if (sequence !== requestSequence.current) return
-      if (streamError) return
-      if (!accumulated) {
-        const fallback = textDeltaFromPayload(finalPayload)
-        if (fallback) { accumulated = fallback; setResult(fallback) }
-      }
-      const text = accumulated || t.text.noResult
+      if (!response.body) throw new TextStreamError('EMPTY_RESULT')
+      const text = await readTextStream(response.body, (next) => {
+        if (sequence === requestSequence.current) setResult(next)
+      }, controller.signal)
+      if (controller.signal.aborted || sequence !== requestSequence.current) return
       setResult(text)
-      await saveStudioHistory({ id: `text-${Date.now()}`, type: 'text', source: 'cloud', model: model.name, prompt: value, textResult: text, status: 'COMPLETED', createdAt: Date.now() })
+      setPrompt((current) => current === draft ? '' : current)
+      await saveStudioHistory(submittedOwnerScope, { id: 'text-' + Date.now(), type: 'text', source: 'cloud', model: model.name, prompt: value, textResult: text, status: 'COMPLETED', createdAt: Date.now() })
     } catch (err) {
       if (controller.signal.aborted || sequence !== requestSequence.current) return
-      if (err instanceof ApiError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
+      if (err instanceof ApiError && err.status === 401) {
         await refreshMe()
         if (sequence === requestSequence.current) onNeedConnect()
+      } else if (err instanceof TextStreamError) {
+        setError(err.code === 'EMPTY_RESULT' ? t.text.noResult : err.code === 'INCOMPLETE_STREAM' ? t.text.interrupted : err.message === 'UPSTREAM_ERROR' ? t.text.failed : err.message)
       } else {
-        setError(err instanceof ApiError && err.status === 502 ? t.ws.upstreamUnavailable : err instanceof ApiError ? err.message : t.text.failed)
+        setError(err instanceof ApiError && err.status === 502 ? t.text.upstreamUnavailable : err instanceof ApiError ? err.message : t.text.failed)
       }
     } finally {
       if (sequence === requestSequence.current) {
@@ -203,7 +181,7 @@ export function TextSurface({ model, onOpenPicker, onNeedConnect }: { model: Mod
           <div className="px-4 pt-3">
             <textarea
               value={prompt}
-              onChange={(event) => setPrompt(event.target.value.slice(0, 8000))}
+              onChange={(event) => setPrompt(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault()
@@ -236,8 +214,8 @@ export function TextSurface({ model, onOpenPicker, onNeedConnect }: { model: Mod
                 </div>
               )}
             </div>
-            <button type="button" onClick={() => void generate()} disabled={busy || !prompt.trim()} title={busy ? t.text.generating : t.ws.generate} aria-label={busy ? t.text.generating : t.ws.generate} className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-neutral-900 text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:bg-neutral-300 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 dark:disabled:bg-neutral-700">
-              {busy ? <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" /> : <IconArrowUp className="h-4 w-4" />}
+            <button type="button" onClick={() => busy ? cancelGeneration() : void generate()} disabled={!busy && !prompt.trim()} title={busy ? t.creative.cancel : t.ws.generate} aria-label={busy ? t.creative.cancel : t.ws.generate} className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-neutral-900 text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:bg-neutral-300 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 dark:disabled:bg-neutral-700">
+              {busy ? <IconX className="h-4 w-4" /> : <IconArrowUp className="h-4 w-4" />}
             </button>
           </div>
         </div>

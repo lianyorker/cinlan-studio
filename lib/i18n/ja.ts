@@ -40,7 +40,14 @@ export const ja = {
     empty: '利用可能なモデルがありません。',
     loadError: 'モデルを読み込めませんでした。内蔵カタログを表示します。',
   },
-  ws: {
+  ws: { videoInputConflict: 'このモデルでは参照画像と参照動画を同時に使用できません。', promptTooLong: 'プロンプトは{count}文字以内にしてください。',
+    imageInputUnsupported: 'このモデルは参照画像に対応していません。画像編集モデルを選択してください。',
+    uploadingAttachments: '添付ファイルをアップロード中…',
+    uploadFailed: 'アップロードに失敗しました。再試行してください。',
+    referenceImageLimit: '参照画像はアップロード中を含め最大{count}枚です。',
+    referenceImageFormat: '参照画像は PNG、JPEG、WebP に対応しています。',
+    referenceImageSize: '参照画像は1バイト以上20 MB以下にしてください。',
+    referenceVideoSize: '1バイト以上32 MB以下の動画ファイルを選択してください。',
     model: 'モデル',
     prompt: 'プロンプト',
     promptPlaceholder: '生成したい画像を説明してください…',
@@ -181,7 +188,7 @@ export const ja = {
     backToLogin: 'アカウントログインに戻る',
     backToAccount: '現在のアカウントに戻る',
   },
-  history: {
+  history: { legacyNotice: 'このデバイスにはアカウント未割り当ての旧記録があります。現在のアカウントの履歴とは別に保管されています。', exportLegacy: 'ファイルにエクスポート', legacyExportFailed: '旧記録をエクスポートできませんでした。再試行してください。',
     title: '生成履歴',
     inProgress: '生成中',
     local: 'ローカル',
@@ -226,7 +233,7 @@ export const ja = {
     manageAccount: 'アカウント管理',
     loginAccount: 'アカウント接続',
   },
-  text: {
+  text: { interrupted: 'テキスト生成が中断されました。再試行してください。', upstreamUnavailable: 'テキストサービスは一時的に利用できません。しばらくしてから再試行してください。',
     title: 'アイデアを書く',
     subtitle: 'アイデアの整理、コピー作成、プロンプト改善をモデルに依頼できます。',
     newText: '新規テキスト',

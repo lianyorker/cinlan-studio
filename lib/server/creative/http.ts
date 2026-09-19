@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { Sub2ApiError } from '../sub2api'
 import { CreativeCoreError } from './errors'
+import { VideoCapabilityError, VideoCapabilityConfigurationError } from '@/lib/video-capabilities'
 
 function sanitizeUpstreamMessage(error: Sub2ApiError) {
   if (error.status >= 500) return 'Sub2API 上游暂时不可用，请稍后重试'
@@ -9,7 +10,7 @@ function sanitizeUpstreamMessage(error: Sub2ApiError) {
 }
 
 export function creativeErrorResponse(error: unknown) {
-  if (error instanceof CreativeCoreError) {
+  if (error instanceof CreativeCoreError || error instanceof VideoCapabilityError || error instanceof VideoCapabilityConfigurationError) {
     return NextResponse.json({ message: error.message, code: error.code }, { status: error.status })
   }
   if (error instanceof Sub2ApiError) {

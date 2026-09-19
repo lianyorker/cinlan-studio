@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react'
 import { useI18n } from '@/lib/i18n'
 import { useStudio } from '@/lib/studio'
 import { api, ApiError, uploadFile, mediaUrl, thumbUrl } from '@/lib/api'
@@ -10,6 +10,9 @@ import { saveStudioHistory } from '@/lib/local/studio-history'
 import { gradientFor, creditCost } from '@/lib/catalog'
 import { generateLocalImage } from '@/lib/local/client'
 import { isLocalModel } from '@/lib/local/model'
+import { modelCapabilitiesForSlug } from '@/lib/model-capabilities'
+import { IMAGE_PROMPT_MAX_LENGTH, VIDEO_PROMPT_MAX_LENGTH } from '@/lib/prompt-limits'
+import { validateVideoGenerationInput } from '@/lib/video-capabilities'
 import type { LocalProgress } from '@/lib/local/types'
 import type { GenStatus, Model, Task, Example } from '@/lib/types'
 import type { CreativeAnalysisMode, CreativeJob } from '@/lib/creative-types'
@@ -87,46 +90,56 @@ function isRecentCreativeJob(job: CreativeJob) {
   return Number.isFinite(updatedAt) && Date.now() - updatedAt <= ACTIVITY_RESTORE_MS
 }
 
-export function GenerationSurface({
-  model,
-  onOpenPicker,
-  onNeedConnect,
-  onUseCloud,
-}: {
+interface GenerationSurfaceProps {
   model: Model
   onOpenPicker: () => void
   onNeedConnect: (mode?: 'login' | 'key' | 'reauth') => void
   onUseCloud: () => void
-}) {
+}
+
+export function GenerationSurface(props: GenerationSurfaceProps) {
+  const { ownerScope } = useStudio()
+  return <GenerationSurfaceContent key={ownerScope ?? 'signed-out'} {...props} />
+}
+
+function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseCloud }: GenerationSurfaceProps) {
   const { t } = useI18n()
-  const { connected, refreshMe, localState, refreshLocal, creativeCore } = useStudio()
+  const { connected, ownerScope, refreshMe, localState, refreshLocal, creativeCore } = useStudio()
   const isVideo = model.type === 'video'
   const local = isLocalModel(model)
+  const capabilities = useMemo(() => model.capabilities ?? modelCapabilitiesForSlug(model.slug, model.type), [model])
 
   const fields = useMemo<FormField[]>(
     () => {
       if (local) return []
       const configured = (model.form_config?.fields as FormField[] | undefined) ?? []
       const capabilityOptions: Record<string, Array<string | number> | undefined> = {
-        aspect_ratio: model.capabilities?.aspect_ratios,
-        quality: model.capabilities?.qualities,
-        resolution: model.capabilities?.resolutions,
+        aspect_ratio: capabilities?.aspect_ratios,
+        quality: capabilities?.qualities,
+        resolution: capabilities?.resolutions,
       }
       return configured.flatMap((field) => {
         if (!isVideo && field.type === 'aspect_ratio') return []
-        if (!(field.type in capabilityOptions) || !model.capabilities) return [field]
+        if (!(field.type in capabilityOptions) || !capabilities) return [field]
         const options = capabilityOptions[field.type] ?? []
         if (!options.length) return []
         const fallback = options.includes(field.default as string | number) ? field.default : options[0]
         return [{ ...field, options, default: fallback }]
       })
     },
-    [isVideo, local, model]
+    [capabilities, isVideo, local, model]
   )
   const controlFields = fields.filter((f) => f.type !== 'prompt' && f.type !== 'image_upload')
   const needsImage = fields.some((f) => f.type === 'image_upload' && f.required)
 
   const [prompt, setPrompt] = useState('')
+  const promptHelpId = useId()
+  const promptLimit = isVideo ? VIDEO_PROMPT_MAX_LENGTH : IMAGE_PROMPT_MAX_LENGTH
+  const promptTooLong = prompt.trim().length > promptLimit
+  const submitting = useRef(false)
+  const draftSequence = useRef(0)
+  const submittedDraft = useRef<{ text: string; sequence: number; generationId: number; images: string[]; video: string } | null>(null)
+  const previousOwnerScope = useRef(ownerScope)
   const [values, setValues] = useState<Record<string, string | number | boolean>>({})
   const [count, setCount] = useState(1)
   const [analysisMode, setAnalysisMode] = useState<CreativeAnalysisMode>('deep')
@@ -135,7 +148,8 @@ export function GenerationSurface({
   const [activityStatus, setActivityStatus] = useState<GenStatus>('PENDING')
   const [slots, setSlots] = useState<Slot[]>([])
   const [error, setError] = useState('')
-  const [imageUrls, setImageUrls] = useState<string[]>([])
+  const [imageUrls, setImageUrlsState] = useState<string[]>([])
+  const imageUrlsRef = useRef<string[]>([])
   const [videoUrl, setVideoUrl] = useState('')
   const [uploading, setUploading] = useState(false)
   const [uploadingVideo, setUploadingVideo] = useState(false)
@@ -153,14 +167,21 @@ export function GenerationSurface({
   const previousModelSlug = useRef<string | null>(null)
   const pollers = useRef<ReturnType<typeof setInterval>[]>([])
   const uploadCounts = useRef({ image: 0, video: 0 })
+  const uploadController = useRef<AbortController | null>(null)
   const activityJobIdRef = useRef('')
 
-  const hasVideoField = fields.some((f) => f.type === 'video_upload')
+  function setImageUrls(next: string[] | ((current: string[]) => string[])) {
+    const urls = typeof next === 'function' ? next(imageUrlsRef.current) : next
+    imageUrlsRef.current = urls
+    setImageUrlsState(urls)
+  }
+
+  const hasVideoField = !local && fields.some((f) => f.type === 'video_upload') && model.video_capabilities?.video_input === true
   const needsVideo = fields.some((f) => f.type === 'video_upload' && f.required)
   const hasImageField = fields.some((f) => f.type === 'image_upload')
-  const canUploadImages = !local && (isVideo ? hasImageField : model.capabilities?.image_edit === true)
-  const maxReferenceImages = isVideo ? 4 : Math.max(0, model.capabilities?.max_reference_images ?? 0)
-  const maxOutputs = Math.min(4, Math.max(1, model.capabilities?.max_outputs ?? 1))
+  const maxReferenceImages = isVideo ? Math.max(0, model.video_capabilities?.max_reference_images ?? 0) : Math.min(4, Math.max(0, capabilities?.max_reference_images ?? 0))
+  const canUploadImages = !local && maxReferenceImages > 0 && (isVideo ? hasImageField && model.video_capabilities?.image_input === true : capabilities?.image_edit === true)
+  const maxOutputs = Math.min(4, Math.max(1, capabilities?.max_outputs ?? 1))
 
   // Real community results for this model (drives the center preview).
   useEffect(() => {
@@ -216,9 +237,30 @@ export function GenerationSurface({
     activityJobIdRef.current = ''
     setActivityStatus('PENDING')
     setError('')
-    setImageUrls([])
-    setVideoUrl('')
-  }, [fields, maxOutputs, model.slug])
+    setAttachmentMenuOpen(false)
+    submitting.current = false
+    submittedDraft.current = null
+    if (previousOwnerScope.current !== ownerScope) {
+      previousOwnerScope.current = ownerScope
+      draftSequence.current += 1
+      setPrompt('')
+      setImageUrls([])
+      setVideoUrl('')
+    }
+  }, [fields, maxOutputs, model.slug, ownerScope])
+
+  // Discard old uploads when the model or its input capabilities change.
+  useEffect(() => {
+    const controller = new AbortController()
+    uploadController.current = controller
+    uploadCounts.current = { image: 0, video: 0 }
+    setUploading(false)
+    setUploadingVideo(false)
+    setImageUrls((current) => canUploadImages ? current.slice(0, maxReferenceImages) : [])
+    if (!canUploadImages) setParentJobId(null)
+    if (!hasVideoField) setVideoUrl('')
+    return () => controller.abort()
+  }, [model.slug, ownerScope, canUploadImages, maxReferenceImages, hasVideoField])
 
   useEffect(
     () => () => {
@@ -232,15 +274,25 @@ export function GenerationSurface({
   useEffect(() => () => pollers.current.forEach(clearInterval), [])
 
   useEffect(() => {
-    if (!creativeCore.enabled || !connected || local || isVideo) return
+    if (!creativeCore.enabled || !connected || !ownerScope || local) return
     let alive = true
+    const generationId = localGenerationId.current
     const resumedPollers: ReturnType<typeof setInterval>[] = []
     let resumeTimer: ReturnType<typeof setTimeout> | undefined
-    void api.creativeJobs(false, 1, 24).then(({ jobs }) => {
-      if (!alive) return
-      const matching = jobs.filter((job) => job.model === model.slug)
-      const active = matching.filter(isActiveCreativeJob).slice(0, maxOutputs)
-      const restored = active[0] ?? matching.find(isRecentCreativeJob)
+    const type = isVideo ? 'video' : 'image'
+    void (async () => {
+      const active: CreativeJob[] = []
+      let page = 1
+      for (;;) {
+        const result = await api.creativeJobs(true, page, 100, type, model.slug)
+        if (!alive || generationId !== localGenerationId.current) return
+        active.push(...result.jobs.filter((job) => job.model === model.slug && (job.mode === 'VIDEO') === isVideo && isActiveCreativeJob(job)))
+        if (!result.pagination.hasMore) break
+        page += 1
+      }
+      const recent = active.length ? [] : (await api.creativeJobs(false, 1, 24, type, model.slug)).jobs
+      if (!alive || generationId !== localGenerationId.current) return
+      const restored = active[0] ?? recent.find((job) => job.model === model.slug && (job.mode === 'VIDEO') === isVideo && isRecentCreativeJob(job))
       if (!restored) return
       const status = compatibleJobStatus(restored.status)
       activityJobIdRef.current = restored.id
@@ -253,10 +305,11 @@ export function GenerationSurface({
       let slotIndex = 0
       for (const job of active) {
         const jobStatus = compatibleJobStatus(job.status)
-        const expectedCount = Math.min(maxOutputs, Math.max(1, Number(job.parameters.count || 1)))
         const resultUrls = job.result_urls ?? []
+        const storedCount = Number(job.parameters.count || 1)
+        const expectedCount = Math.max(Number.isSafeInteger(storedCount) && storedCount > 0 ? storedCount : 1, resultUrls.length)
         const aspectRatio = imageAspectRatioValue(job.parameters.aspect_ratio)
-        tasks.push({ id: job.id, status: jobStatus, model: model.name, prompt: job.prompt, type: 'image', resultUrls, expectedCount, slotIndex, aspectRatio })
+        tasks.push({ id: job.id, status: jobStatus, model: model.name, prompt: job.prompt, type, resultUrls, expectedCount, slotIndex, aspectRatio })
         for (let index = 0; index < expectedCount; index += 1) {
           restoredSlots.push(resultUrls[index]
             ? { status: 'done', url: resultUrls[index], aspectRatio }
@@ -268,18 +321,18 @@ export function GenerationSurface({
       setCurrentCloudTasks(tasks)
       setSlots(restoredSlots)
       resumeTimer = setTimeout(() => {
-        if (!alive) return
+        if (!alive || generationId !== localGenerationId.current) return
         for (const job of jobsToPoll) {
           resumedPollers.push(pollCreative(job.id, job.expectedCount, job.slotIndex, job.aspectRatio, tasks.find((task) => task.id === job.id)?.prompt))
         }
       }, 0)
-    }).catch(() => {})
+    })().catch(() => {})
     return () => {
       alive = false
       if (resumeTimer) clearTimeout(resumeTimer)
       resumedPollers.forEach(clearInterval)
     }
-  }, [connected, creativeCore.enabled, isVideo, local, maxOutputs, model.name, model.slug])
+  }, [connected, ownerScope, creativeCore.enabled, isVideo, local, maxOutputs, model.name, model.slug])
 
   const cost = creditCost(model, values, count)
   const busy = slots.some((s) => s.status === 'pending')
@@ -294,19 +347,14 @@ export function GenerationSurface({
       const key = BODY_KEY[f.type]
       if (key && values[f.type] !== undefined && values[f.type] !== '') body[key] = values[f.type]
     }
-    if (imageUrls.length) {
-      if (!isVideo) body.imageUrls = imageUrls
-      else if (imageUrls.length > 1 || model.slug === 'seedance-1.5-pro') body.imageUrls = imageUrls
-      else if (model.slug === 'vidu-q3') body.image = imageUrls[0]
-      else body.imageUrl = imageUrls[0]
-    }
+    if (imageUrls.length) body.imageUrls = imageUrls
     if (videoUrl) body.videoUrl = videoUrl
     if (creativeCore.enabled && !isVideo) {
       body.analysis_mode = analysisMode
       if (parentJobId) body.parent_job_id = parentJobId
     }
     if (!isVideo && !body.aspectRatio) {
-      const inferredAspectRatio = imageAspectRatioFromPrompt(promptOverride, model.capabilities?.aspect_ratios)
+      const inferredAspectRatio = imageAspectRatioFromPrompt(promptOverride, capabilities?.aspect_ratios)
       if (inferredAspectRatio) body.aspectRatio = inferredAspectRatio
     }
     // model-specific field keys the generic map doesn't cover
@@ -318,73 +366,113 @@ export function GenerationSurface({
     return body
   }
 
-  async function uploadReference(file: File, setBusy: (b: boolean) => void, kind: 'image' | 'video'): Promise<string> {
-    if (!connected) {
-      onNeedConnect()
-      return ''
-    }
-    uploadCounts.current[kind] += 1
-    setBusy(true)
-    setError('')
+  async function uploadReference(file: File, signal: AbortSignal): Promise<string> {
+    if (signal.aborted) return ''
     try {
-      return await uploadFile(file)
+      return await uploadFile(file, signal)
     } catch (err) {
+      if (signal.aborted) return ''
       if (err instanceof ApiError && err.status === 401 && err.code === 'AUTH_REQUIRED') {
         await refreshMe()
-        onNeedConnect()
+        if (!signal.aborted) onNeedConnect()
         return ''
       }
-      setError(err instanceof ApiError ? err.message : 'Upload failed')
+      setError(err instanceof ApiError ? err.message : t.ws.uploadFailed)
       return ''
+    }
+  }
+
+  async function uploadImages(files: File[]) {
+    if (!files.length) return
+    if (!canUploadImages) { setError(t.ws.imageInputUnsupported); return }
+    if (isVideo && videoUrl && !model.video_capabilities?.allow_mixed_inputs) { setError(t.ws.videoInputConflict); return }
+    if (!connected) { onNeedConnect(); return }
+    const signal = uploadController.current?.signal
+    if (!signal || signal.aborted) return
+    const remaining = Math.max(0, maxReferenceImages - imageUrlsRef.current.length - uploadCounts.current.image)
+    if (files.length > remaining) {
+      setError(t.ws.referenceImageLimit.replace('{count}', String(maxReferenceImages)))
+      return
+    }
+    if (files.some((file) => !['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type))) {
+      setError(t.ws.referenceImageFormat)
+      return
+    }
+    if (files.some((file) => file.size === 0 || file.size > 20 * 1024 * 1024)) {
+      setError(t.ws.referenceImageSize)
+      return
+    }
+    setError('')
+    // Reserve the entire batch until all its URLs are visible in the composer.
+    uploadCounts.current.image += files.length
+    setUploading(true)
+    try {
+      const urls = (await Promise.all(files.map((file) => uploadReference(file, signal)))).filter(Boolean)
+      if (!signal.aborted) setImageUrls((current) => [...current, ...urls])
     } finally {
-      uploadCounts.current[kind] = Math.max(0, uploadCounts.current[kind] - 1)
-      if (uploadCounts.current[kind] === 0) setBusy(false)
+      if (!signal.aborted) {
+        uploadCounts.current.image -= files.length
+        setUploading(uploadCounts.current.image > 0)
+      }
     }
   }
 
   async function doImageUpload(e: ChangeEvent<HTMLInputElement>) {
-    const input = e.target
-    const files = Array.from(input.files ?? []).filter((file) => file.type.startsWith('image/')).slice(0, Math.max(0, maxReferenceImages - imageUrls.length))
-    if (!files.length) return
-    const urls = (await Promise.all(files.map((file) => uploadReference(file, setUploading, 'image')))).filter(Boolean)
-    setImageUrls((current) => [...current, ...urls].slice(0, maxReferenceImages))
-    input.value = ''
+    const files = Array.from(e.target.files ?? [])
+    e.target.value = ''
+    await uploadImages(files)
   }
 
   async function doVideoUpload(e: ChangeEvent<HTMLInputElement>) {
-    const input = e.target
-    const file = input.files?.[0]
-    if (!file) return
-    const url = await uploadReference(file, setUploadingVideo, 'video')
-    if (url) setVideoUrl(url)
-    input.value = ''
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !hasVideoField) return
+    if (imageUrlsRef.current.length && !model.video_capabilities?.allow_mixed_inputs) { setError(t.ws.videoInputConflict); return }
+    if (!connected) { onNeedConnect(); return }
+    if (!file.type.startsWith('video/') || file.size === 0 || file.size > 32 * 1024 * 1024) {
+      setError(t.ws.referenceVideoSize)
+      return
+    }
+    const signal = uploadController.current?.signal
+    if (!signal || signal.aborted) return
+    setError('')
+    if (uploadCounts.current.video > 0) return
+    uploadCounts.current.video += 1
+    setUploadingVideo(true)
+    try {
+      const url = await uploadReference(file, signal)
+      if (url && !signal.aborted) setVideoUrl(url)
+    } finally {
+      if (!signal.aborted) {
+        uploadCounts.current.video -= 1
+        setUploadingVideo(false)
+      }
+    }
   }
 
   function pasteReference(event: ClipboardEvent<HTMLElement>) {
-    if (!canUploadImages) return
-    if (event.clipboardData.getData('text/plain').trim()) return
     const itemFiles = Array.from(event.clipboardData.items)
       .filter((entry) => entry.kind === 'file' && entry.type.startsWith('image/'))
       .map((entry) => entry.getAsFile())
       .filter((file): file is File => file !== null)
-    const files = (itemFiles.length ? itemFiles : Array.from(event.clipboardData.files).filter((entry) => entry.type.startsWith('image/')))
-      .slice(0, Math.max(0, maxReferenceImages - imageUrls.length))
+    const files = itemFiles.length ? itemFiles : Array.from(event.clipboardData.files).filter((entry) => entry.type.startsWith('image/'))
     if (!files.length) return
-    event.preventDefault()
-    void Promise.all(files.map((file) => uploadReference(file, setUploading, 'image'))).then((urls) => {
-      setImageUrls((current) => [...current, ...urls.filter(Boolean)].slice(0, maxReferenceImages))
-    })
+    // Keep native text insertion when a clipboard contains both text and image files.
+    if (!event.clipboardData.getData('text/plain')) event.preventDefault()
+    void uploadImages(files)
   }
 
   async function runOne(index: number, promptOverride: string, temporaryTaskId: string, idempotencyKey: string, requestBody: Record<string, unknown>) {
+    const generationId = localGenerationId.current
     const body = { ...requestBody, idempotency_key: `${idempotencyKey}-${index}` }
     const aspectRatio = imageAspectRatioValue(requestBody.aspectRatio ?? requestBody.aspect_ratio)
     setCurrentCloudTasks((prev) => prev.map((task) => task.id === temporaryTaskId ? { ...task, status: 'IN_PROGRESS' } : task))
     try {
       const res = isVideo ? await api.generateVideo(body) : await api.generateImage({ ...body, count: 1 })
+      if (generationId !== localGenerationId.current) return
       const status = res.status ?? 'IN_PROGRESS'
       const resultUrl = res.result_url ?? res.result_urls?.[0]
-      if (creativeCore.enabled && !isVideo) {
+      if (creativeCore.enabled && res.persistent !== false) {
         setParentJobId(null)
         if (!activityJobIdRef.current) {
           activityJobIdRef.current = res.id
@@ -405,7 +493,7 @@ export function GenerationSurface({
       }
       if (status === 'COMPLETED' && resultUrl) {
         setSlot(index, { status: 'done', url: resultUrl, aspectRatio })
-        await saveStudioHistory({ id: `${model.slug}-${res.id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptOverride, resultUrl, status: 'COMPLETED', createdAt: Date.now() }).catch(() => {})
+        if (ownerScope) await saveStudioHistory(ownerScope, { id: `${model.slug}-${res.id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptOverride, resultUrl, status: 'COMPLETED', createdAt: Date.now() }).catch(() => {})
         setCurrentCloudTasks((prev) => prev.filter((task) => task.id !== temporaryTaskId))
         setRefreshToken((prev) => prev + 1)
         void refreshMe()
@@ -414,6 +502,7 @@ export function GenerationSurface({
       setCurrentCloudTasks((prev) => prev.map((task) => task.id === temporaryTaskId ? { ...task, id: res.id, status: 'IN_PROGRESS', slotIndex: index, aspectRatio } : task))
       await poll(res.id, index, promptOverride)
     } catch (e) {
+      if (generationId !== localGenerationId.current) return
       setCurrentCloudTasks((prev) => prev.filter((task) => task.id !== temporaryTaskId))
       handleError(e, index)
     }
@@ -428,6 +517,7 @@ export function GenerationSurface({
   }
 
   function pollCreative(id: string, expectedCount: number, slotStart = 0, aspectRatio?: number, taskPrompt = '') {
+    const generationId = localGenerationId.current
     let polls = 0
     let failures = 0
     let running = false
@@ -438,6 +528,7 @@ export function GenerationSurface({
       pollers.current = pollers.current.filter((poller) => poller !== interval)
     }
     const tick = async () => {
+      if (generationId !== localGenerationId.current) { stop(); return }
       if (running) return
       running = true
       polls += 1
@@ -448,7 +539,8 @@ export function GenerationSurface({
           updateSlotRange(slotStart, expectedCount, () => ({ status: 'error', error: t.ws.failed, aspectRatio }))
           return
         }
-        const task = await api.task(id, isVideo ? 'video' : 'image')
+        const task = await api.task(id, isVideo ? 'video' : 'image', model.slug)
+        if (generationId !== localGenerationId.current) { stop(); return }
         failures = 0
         const urls = task.result_urls?.length ? task.result_urls : task.result_url ? [task.result_url] : []
         if (activityJobIdRef.current === id) setActivityStatus(task.status)
@@ -463,7 +555,7 @@ export function GenerationSurface({
           }
           return existing ? current.map((item) => item.id === id ? updated : item) : [...current, updated]
         })
-        const visibleCount = Math.max(expectedCount, urls.length)
+        const visibleCount = expectedCount
         updateSlotRange(slotStart, visibleCount, (index) => urls[index]
           ? { status: 'done', url: urls[index], aspectRatio }
           : { status: 'pending', aspectRatio })
@@ -487,10 +579,12 @@ export function GenerationSurface({
           void refreshMe()
         }
       } catch (pollError) {
+        if (generationId !== localGenerationId.current) { stop(); return }
         failures += 1
         if (failures >= 3) {
           stop()
           setCurrentCloudTasks((current) => current.filter((task) => task.id !== id))
+          updateSlotRange(slotStart, expectedCount, () => ({ status: 'error', error: pollError instanceof ApiError ? pollError.message : t.ws.failed, aspectRatio }))
           handleError(pollError, slotStart)
         }
       } finally {
@@ -504,11 +598,13 @@ export function GenerationSurface({
   }
 
   async function retryCreative(jobId: string) {
+    const generationId = ++localGenerationId.current
     setError('')
     pollers.current.forEach(clearInterval)
     pollers.current = []
     try {
       const result = await api.retryCreativeJob(jobId)
+      if (generationId !== localGenerationId.current) return
       const status = compatibleJobStatus(result.status)
       const expectedCount = Math.min(maxOutputs, Math.max(1, Number(result.parameters.count || 1)))
       const aspectRatio = imageAspectRatioValue(result.parameters.aspect_ratio)
@@ -521,6 +617,7 @@ export function GenerationSurface({
       setRefreshToken((current) => current + 1)
       pollCreative(result.id, expectedCount, 0, aspectRatio, result.prompt)
     } catch (retryError) {
+      if (generationId !== localGenerationId.current) return
       const rawMessage = retryError instanceof ApiError ? retryError.message : t.ws.failed
       const message = retryError instanceof ApiError && retryError.status === 401
         ? t.connect.needKey
@@ -596,7 +693,10 @@ export function GenerationSurface({
   }
 
   function poll(id: string, index: number, promptSnapshot = prompt) {
+    const generationId = localGenerationId.current
     return new Promise<void>((resolve) => {
+      let running = false
+      let failures = 0
       let n = 0
       let settled = false
       const settle = () => {
@@ -608,6 +708,8 @@ export function GenerationSurface({
         return true
       }
       const iv = setInterval(async () => {
+        if (generationId !== localGenerationId.current) { settle(); return }
+        if (running || settled) return
         n += 1
         if (n > MAX_POLLS) {
           settle()
@@ -616,20 +718,27 @@ export function GenerationSurface({
           return
         }
         let task: Task
+        running = true
         try {
-          task = await api.task(id, isVideo ? 'video' : 'image')
+          task = await api.task(id, isVideo ? 'video' : 'image', model.slug)
+          if (generationId !== localGenerationId.current) { settle(); return }
+          failures = 0
         } catch (e) {
+          if (generationId !== localGenerationId.current) { settle(); return }
+          if (++failures < 3) return
           settle()
           setCurrentCloudTasks((prev) => prev.filter((task) => task.id !== id))
           handleError(e, index)
           return
+        } finally {
+          running = false
         }
         const urls = task.result_urls?.length ? task.result_urls : task.result_url ? [task.result_url] : []
         if (task.status === 'COMPLETED' || task.status === 'PARTIAL_SUCCESS') {
           settle()
           const firstUrl = urls[0]
           setSlot(index, firstUrl ? { status: 'done', url: firstUrl } : { status: 'error', error: t.creative.partial })
-          if (firstUrl) await saveStudioHistory({ id: `${model.slug}-${id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptSnapshot, resultUrl: firstUrl, status: 'COMPLETED', createdAt: Date.now() }).catch(() => {})
+          if (firstUrl && ownerScope) await saveStudioHistory(ownerScope, { id: `${model.slug}-${id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptSnapshot, resultUrl: firstUrl, status: 'COMPLETED', createdAt: Date.now() }).catch(() => {})
           setCurrentCloudTasks((prev) => prev.filter((task) => task.id !== id))
           setRefreshToken((prev) => prev + 1)
           void refreshMe()
@@ -640,7 +749,7 @@ export function GenerationSurface({
           setCurrentCloudTasks((prev) => prev.filter((task) => task.id !== id))
           const message = task.error || (task.status === 'CANCELLED' ? t.creative.cancelled : task.status === 'EXPIRED' ? t.creative.expired : t.ws.failed)
           setSlot(index, { status: 'error', error: message })
-          await saveStudioHistory({ id: `${model.slug}-${id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptSnapshot, status: 'FAILED', error: message, createdAt: Date.now() }).catch(() => {})
+          if (ownerScope) await saveStudioHistory(ownerScope, { id: `${model.slug}-${id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptSnapshot, status: 'FAILED', error: message, createdAt: Date.now() }).catch(() => {})
           void refreshMe()
         }
       }, POLL_MS)
@@ -705,22 +814,31 @@ export function GenerationSurface({
 
   function generate(promptOverride?: string) {
     const nextPrompt = (promptOverride ?? prompt).trim()
-    if (!local && !connected) return onNeedConnect()
-    if (!nextPrompt || busy) return
+    if (!local && (!connected || !ownerScope)) return onNeedConnect()
+    if (!nextPrompt || busy || submitting.current || uploadCounts.current.image > 0 || uploadCounts.current.video > 0) return
+    if (nextPrompt.length > promptLimit) { setError(t.ws.promptTooLong.replace('{count}', String(promptLimit))); return }
     if (needsImage && !imageUrls.length) { setError(t.ws.referenceImageRequired); return }
     if (needsVideo && !videoUrl) { setError(t.ws.referenceVideoRequired); return }
     const requestBody = buildBody(nextPrompt)
+    if (isVideo && model.video_capabilities) {
+      try { validateVideoGenerationInput(requestBody, model.video_capabilities) }
+      catch (validationError) { setError(validationError instanceof Error ? validationError.message : t.ws.failed); return }
+    }
     setError('')
-    setPrompt('')
+    if (promptOverride !== undefined) {
+      draftSequence.current += 1
+      setPrompt(promptOverride)
+    }
+    submitting.current = true
     setActivityJobId('')
     activityJobIdRef.current = ''
     setActivityStatus('PENDING')
     pollers.current.forEach(clearInterval)
     pollers.current = []
     setCurrentCloudTasks([])
-    const generationId = local ? localGenerationId.current + 1 : 0
+    const generationId = ++localGenerationId.current
+    submittedDraft.current = { text: promptOverride ?? prompt, sequence: draftSequence.current, generationId, images: [...imageUrlsRef.current], video: videoUrl }
     if (local) {
-      localGenerationId.current = generationId
       for (const url of localObjectUrls.current) URL.revokeObjectURL(url)
       localObjectUrls.current.clear()
     }
@@ -740,9 +858,6 @@ export function GenerationSurface({
     }))
     if (!local) {
       setCurrentCloudTasks(cloudTasks)
-      setImageUrls([])
-      setVideoUrl('')
-      setParentJobId(null)
       setAttachmentMenuOpen(false)
     }
     if (local) {
@@ -751,6 +866,19 @@ export function GenerationSurface({
       void runCloudBatch(nextPrompt, cloudTasks, globalThis.crypto.randomUUID(), requestBody)
     }
   }
+
+  useEffect(() => {
+    if (!slots.length || slots.some((slot) => slot.status === 'pending')) return
+    submitting.current = false
+    const draft = submittedDraft.current
+    if (!draft || draft.generationId !== localGenerationId.current) return
+    submittedDraft.current = null
+    if (slots.some((slot) => slot.status === 'error')) return
+    if (draft.sequence === draftSequence.current) setPrompt((current) => current === draft.text ? '' : current)
+    if (imageUrlsRef.current.length === draft.images.length && imageUrlsRef.current.every((url, index) => url === draft.images[index])) setImageUrls([])
+    setVideoUrl((current) => current === draft.video ? '' : current)
+    setParentJobId(null)
+  }, [slots])
 
   useEffect(() => {
     if (connected) setError((current) => current === t.connect.needKey ? '' : current)
@@ -777,10 +905,10 @@ export function GenerationSurface({
               : undefined
           }
           refreshToken={refreshToken}
-          onRetry={creativeCore.enabled && !isVideo && !local && !busy ? retryCreative : undefined}
-          onCancel={creativeCore.enabled && !isVideo && !local ? cancelCreativeTask : undefined}
+          onRetry={creativeCore.enabled && !local && !busy ? retryCreative : undefined}
+          onCancel={creativeCore.enabled && !local ? cancelCreativeTask : undefined}
           onRemoved={(jobId) => setCurrentCloudTasks((current) => current.filter((task) => task.id !== jobId))}
-          onContinueEdit={model.capabilities?.image_edit ? ({ jobId, resultUrl }) => {
+          onContinueEdit={canUploadImages && !busy && !uploading && !uploadingVideo ? ({ jobId, resultUrl }) => {
             setImageUrls([resultUrl])
             setParentJobId(jobId)
             setPrompt('')
@@ -793,7 +921,7 @@ export function GenerationSurface({
       </div>
 
       <div className="composer-dock pointer-events-none relative shrink-0 max-w-full px-3 pb-3 sm:px-4 sm:pb-5">
-        {creativeCore.enabled && activityJobId && !isVideo && (
+        {creativeCore.enabled && activityJobId && (
           <CreativeActivity
             jobId={activityJobId}
             status={activityStatus}
@@ -816,16 +944,17 @@ export function GenerationSurface({
             </div>
           </div>
         )}
-        <div className="composer-shell pointer-events-auto mx-auto w-full min-w-0 max-w-5xl">
-          {canUploadImages && <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={doImageUpload} />}
+        <div className="composer-shell pointer-events-auto mx-auto w-full min-w-0 max-w-5xl" onPaste={pasteReference}>
+          {canUploadImages && <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={doImageUpload} />}
           {hasVideoField && <input ref={videoRef} type="file" accept="video/*" hidden onChange={doVideoUpload} />}
           <div className="px-4 pt-3">
             <textarea
               ref={promptRef}
               rows={3}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value.slice(0, 2000))}
-              onPaste={pasteReference}
+              onChange={(e) => { draftSequence.current += 1; setPrompt(e.target.value) }}
+              aria-invalid={promptTooLong}
+              aria-describedby={promptHelpId}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault()
@@ -839,9 +968,9 @@ export function GenerationSurface({
 
           <div className="flex min-w-0 max-w-full items-center gap-2 px-3 pb-3 pt-2">
             <div className="flex shrink-0 items-center gap-1.5">
-              {!local && (canUploadImages || hasVideoField) && (
+              {!local && (
                 <div className="relative shrink-0">
-                  <button type="button" onClick={() => setAttachmentMenuOpen((open) => !open)} disabled={uploading || uploadingVideo} title={t.ws.addAttachment} aria-label={t.ws.addAttachment} className="grid h-8 w-8 place-items-center rounded-full border border-transparent bg-transparent text-neutral-600 transition hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-50 dark:border-transparent dark:bg-transparent dark:hover:bg-neutral-800 dark:hover:text-white">
+                  <button type="button" onClick={() => setAttachmentMenuOpen((open) => !open)} disabled={uploading || uploadingVideo || (!canUploadImages && !hasVideoField)} title={canUploadImages || hasVideoField ? t.ws.addAttachment : t.ws.imageInputUnsupported} aria-label={t.ws.addAttachment} className="grid h-8 w-8 place-items-center rounded-full border border-transparent bg-transparent text-neutral-600 transition hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-50 dark:border-transparent dark:bg-transparent dark:hover:bg-neutral-800 dark:hover:text-white">
                     {uploading || uploadingVideo ? <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" /> : <IconPlus className="h-4 w-4" />}
                   </button>
                   {attachmentMenuOpen && (
@@ -856,7 +985,7 @@ export function GenerationSurface({
                 <div key={`${imageUrl.slice(0, 32)}-${index}`} data-testid="reference-image-preview" className="group/img relative grid h-8 w-8 shrink-0 place-items-center overflow-hidden rounded-md border border-neutral-200 bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-900">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={thumbUrl(imageUrl, 128)} alt={`${t.ws.removeReferenceImage} ${index + 1}`} decoding="async" width={32} height={32} className="h-full w-full object-cover" />
-                  <button type="button" onClick={() => setImageUrls((current) => current.filter((_, itemIndex) => itemIndex !== index))} className="absolute inset-0 grid place-items-center bg-black/50 text-white opacity-0 transition group-hover/img:opacity-100 focus:opacity-100" aria-label={`${t.ws.removeReferenceImage} ${index + 1}`}>×</button>
+                  <button type="button" onClick={() => { setImageUrls((current) => current.filter((_, itemIndex) => itemIndex !== index)); setParentJobId(null) }} className="absolute inset-0 grid place-items-center bg-black/50 text-white opacity-0 transition group-hover/img:opacity-100 focus:opacity-100" aria-label={`${t.ws.removeReferenceImage} ${index + 1}`}>×</button>
                 </div>
               ))}
               {hasVideoField && videoUrl && (
@@ -915,10 +1044,13 @@ export function GenerationSurface({
               </div>}
               {!busy && (local || cost != null) && <span className="px-1 text-[11px] font-medium text-neutral-400">{local ? t.local.free : cost}</span>}
             </div>
-            <button type="button" onClick={() => generate()} disabled={busy || !prompt.trim()} title={busy ? `${t.ws.generating} ${settledCount}/${slots.length}` : t.ws.generate} aria-label={busy ? t.ws.generating : t.ws.generate} className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-neutral-900 text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:bg-neutral-300 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 dark:disabled:bg-neutral-700">
+            <button type="button" onClick={() => generate()} disabled={busy || uploading || uploadingVideo || !prompt.trim() || promptTooLong} title={uploading || uploadingVideo ? t.ws.uploadingAttachments : busy ? `${t.ws.generating} ${settledCount}/${slots.length}` : t.ws.generate} aria-label={busy ? t.ws.generating : t.ws.generate} className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-neutral-900 text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:bg-neutral-300 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 dark:disabled:bg-neutral-700">
               {busy ? <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" /> : <IconArrowUp className="h-4 w-4" />}
             </button>
           </div>
+          <p id={promptHelpId} data-testid="generation-prompt-length" role={promptTooLong ? 'alert' : undefined} className={`px-4 pb-2 text-right text-[11px] tabular-nums ${promptTooLong ? 'text-red-500' : 'text-neutral-400'}`}>
+            {promptTooLong ? `${t.ws.promptTooLong.replace('{count}', String(promptLimit))} ` : ''}{prompt.trim().length.toLocaleString()} / {promptLimit.toLocaleString()}
+          </p>
           {asksForMultipleImages && !busy && !generationError && slots.length === 0 && (
             <p role="note" className="border-t border-amber-100 bg-amber-50 px-4 py-2 text-xs text-amber-700 dark:border-amber-950 dark:bg-amber-950/20 dark:text-amber-300">{t.ws.multipleImageHint}</p>
           )}

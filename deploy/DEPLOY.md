@@ -25,7 +25,7 @@ Windows 上生成的 `.next/standalone` 含 Windows 原生依赖，不能上传�
 先在本地核对发布包输出的 SHA-256，再上传到服务器。以下文件名以当前版本为例，实际以发布包为准：
 
 ```bash
-sha256sum /tmp/cinlan-studio-0.2.9-linux-source-20260911.tar.gz
+sha256sum /tmp/cinlan-studio-0.2.12-linux-source.tar.gz
 ```
 
 创建系统用户和目录：
@@ -38,7 +38,7 @@ sudo install -d -o cinlan -g cinlan /opt/cinlan-studio /var/lib/cinlan-studio/as
 首次安装源码包：
 
 ```bash
-sudo -u cinlan tar -xzf /tmp/cinlan-studio-0.2.9-linux-source-20260911.tar.gz \
+sudo -u cinlan tar -xzf /tmp/cinlan-studio-0.2.12-linux-source.tar.gz \
   --strip-components=1 -C /opt/cinlan-studio
 cd /opt/cinlan-studio
 sudo -u cinlan npm ci
@@ -74,6 +74,7 @@ SUB2API_STUDIO_IMAGE_GROUP_ID=REPLACE_WITH_IMAGE_GROUP_ID
 SUB2API_STUDIO_TEXT_GROUP_ID=
 SUB2API_STUDIO_VIDEO_GROUP_ID=
 SUB2API_STUDIO_MODEL_GROUP_MAP={}
+SUB2API_STUDIO_VIDEO_CAPABILITIES_MAP={}
 CINLAN_ALLOW_API_KEY_LOGIN=false
 CINLAN_STUDIO_INSTALLATION_ID=cinlan-studio-production
 CREATIVE_ASSET_STORAGE_DIR=/var/lib/cinlan-studio/assets
@@ -83,11 +84,13 @@ PGSSLMODE=disable
 
 `SUB2API_STUDIO_IMAGE_GROUP_ID`、`SUB2API_STUDIO_TEXT_GROUP_ID`、`SUB2API_STUDIO_VIDEO_GROUP_ID` 分别控制图像、文字、视频能力及侧边栏入口。未配置的能力不会显示；配置分组被确认删除后，对应能力返回 `STUDIO_GROUP_NOT_FOUND`，不会自动切换到其他分组。`SUB2API_STUDIO_GROUP_ID` 仅保留为旧版图片分组兼容项。
 
+`SUB2API_STUDIO_VIDEO_CAPABILITIES_MAP` 可按精确型号配置时长、比例和上传能力；格式示例见 `deploy/.env.production.example`。配置优先于数据库已验证能力和上游元数据，未知型号不会出现未经声明的上传、时长和比例控件。无效配置会明确返回配置错误。
+
 账号登录、2FA 和嵌入 SSO 是生产默认入口。只有明确设置 `CINLAN_ALLOW_API_KEY_LOGIN=true` 才显示手动 Key 登录。Web 与独立 Worker 必须加载相同的 `DATABASE_URL`、`CINLAN_SESSION_SECRET` 和 `CINLAN_STUDIO_INSTALLATION_ID`。
 
 不要把 `/etc/cinlan-studio.env` 复制回源码目录或发布包。
 
-`CREATIVE_ASSET_STORAGE_DIR` 必须允许 Web service 用户写入。`0.2.9` 会在该目录下自动创建 `.thumbnails`，其中只保存可重建的 WebP 预览缓存；原图仍保存在原有 `reference/`、`result/` 等目录中。
+`CREATIVE_ASSET_STORAGE_DIR` 必须允许 Web service 用户写入。`0.2.10` 会在该目录下保存图片和视频的参考素材及结果，并在 `.thumbnails` 中缓存可重建的图片预览。视频可能占用较大磁盘空间，该目录需要持久化并纳入备份。
 
 ## 4. 数据库迁移
 
@@ -114,7 +117,7 @@ sudo -u cinlan bash -lc '
 '
 ```
 
-结果必须包含 `001_creative_core.sql`、`003_studio_credential_broker.sql` 和 `004_creative_job_retry_tuning.sql`。缺少 `001` 或 `003` 时账号仍可登录，但模型目录和生成会明确返回 `CREATIVE_SCHEMA_OUTDATED`；缺少 `004` 时现有表不会采用新的 `max_attempts` 默认值，发布前必须补齐迁移。
+结果必须包含 `001_creative_core.sql`、`003_studio_credential_broker.sql`、`004_creative_job_retry_tuning.sql` 和 `005_video_jobs.sql`。缺少 `001` 或 `003` 时账号仍可登录，但模型目录和生成会明确返回 `CREATIVE_SCHEMA_OUTDATED`；缺少 `004` 时现有表不会采用新的 `max_attempts` 默认值，发布前必须补齐迁移。
 
 ## 5. 安装 systemd service
 

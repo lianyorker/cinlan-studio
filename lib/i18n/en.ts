@@ -38,7 +38,14 @@ export const en = {
     empty: 'No models available.',
     loadError: "Couldn't load models. Showing the built-in catalog.",
   },
-  ws: {
+  ws: { videoInputConflict: 'This model accepts an image or a video reference, but cannot combine both.', promptTooLong: 'The prompt exceeds {count} characters. Shorten it before generating.',
+    imageInputUnsupported: 'This model does not support reference images. Choose an image editing model.',
+    uploadingAttachments: 'Uploading attachments…',
+    uploadFailed: 'Upload failed. Please try again.',
+    referenceImageLimit: 'This model supports up to {count} reference images, including uploads in progress.',
+    referenceImageFormat: 'Reference images must be PNG, JPEG, or WebP.',
+    referenceImageSize: 'Each reference image must be between 1 byte and 20 MB.',
+    referenceVideoSize: 'Select a video file between 1 byte and 32 MB.',
     model: 'Model',
     prompt: 'Prompt',
     promptPlaceholder: 'Describe what you want to generate…',
@@ -179,7 +186,7 @@ export const en = {
     backToLogin: 'Back to account login',
     backToAccount: 'Back to current account',
   },
-  history: {
+  history: { legacyNotice: 'This device has unassigned older records, kept separate from this account.', exportLegacy: 'Export to file', legacyExportFailed: 'Could not export older records. Please try again.',
     title: 'History',
     inProgress: 'In progress',
     local: 'Local',
@@ -224,7 +231,7 @@ export const en = {
     manageAccount: 'Manage account',
     loginAccount: 'Connect account',
   },
-  text: {
+  text: { interrupted: 'Text generation was interrupted. Please retry.', upstreamUnavailable: 'The text service is temporarily unavailable. Please try again later.',
     title: 'Write your idea',
     subtitle: 'Ask the model to shape an idea, write copy, or refine a prompt.',
     newText: 'New text',

@@ -4,6 +4,7 @@ import { creativeGenerationContract } from '@/lib/server/creative/contracts'
 import { creativeOwnerContext } from '@/lib/server/creative/context'
 import { creativeErrorResponse } from '@/lib/server/creative/http'
 import { creativeJobDto, listCreativeJobs } from '@/lib/server/creative/repository'
+import { creativeListQuery } from '@/lib/server/creative/list-query'
 
 export async function GET(request: Request) {
   if (!creativeCoreConfigured()) {
@@ -11,13 +12,10 @@ export async function GET(request: Request) {
   }
   try {
     const url = new URL(request.url)
-    const page = Math.max(1, Number(url.searchParams.get('page') || 1))
-    const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 24)))
-    if (url.searchParams.get('type') === 'video') {
-      return NextResponse.json({ generations: [], pagination: { page, pageSize, totalCount: 0, workCount: 0, totalPages: 0, hasMore: false } })
-    }
+    const query = creativeListQuery(url)
+    const { page, pageSize } = query
     const { owner } = await creativeOwnerContext()
-    const result = await listCreativeJobs(owner.id, { page, pageSize })
+    const result = await listCreativeJobs(owner.id, query)
     const jobs = await Promise.all(result.rows.map(creativeJobDto))
     return NextResponse.json({
       generations: jobs.map(creativeGenerationContract),

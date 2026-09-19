@@ -1,4 +1,5 @@
 import type { ModelCapabilities } from './creative-types'
+import type { VideoModelCapabilities } from './video-capabilities'
 
 export interface ModelCreditConfig {
   cost?: number
@@ -19,9 +20,11 @@ export interface Model {
   thumbnail_url?: string | null
   logo_url?: string | null
   capabilities?: ModelCapabilities
+  video_capabilities?: VideoModelCapabilities
 }
 
 export interface Me {
+  history_scope: string
   id: string | number
   email: string | null
   name?: string | null
@@ -64,6 +67,7 @@ export interface GenerateResult {
   expires_at?: number | string
   poll_url?: string
   estimated_cost?: number | null
+  persistent?: boolean
 }
 
 /** /api/v1/generations 항목 — 토큰 소유자의 클라우드 생성 기록 */

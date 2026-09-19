@@ -40,7 +40,14 @@ export const ko = {
     empty: '사용 가능한 모델이 없습니다.',
     loadError: '모델을 불러오지 못해 기본 카탈로그를 표시합니다.',
   },
-  ws: {
+  ws: { videoInputConflict: '이 모델에서는 참조 이미지와 영상을 동시에 사용할 수 없습니다.', promptTooLong: '프롬프트는 {count}자 이내로 줄여주세요.',
+    imageInputUnsupported: '이 모델은 참조 이미지를 지원하지 않습니다. 이미지 편집 모델을 선택하세요.',
+    uploadingAttachments: '첨부 파일 업로드 중…',
+    uploadFailed: '업로드하지 못했습니다. 다시 시도하세요.',
+    referenceImageLimit: '업로드 중인 파일을 포함하여 참조 이미지를 최대 {count}장 사용할 수 있습니다.',
+    referenceImageFormat: '참조 이미지는 PNG, JPEG, WebP 형식만 지원합니다.',
+    referenceImageSize: '참조 이미지는 1바이트 이상 20 MB 이하여야 합니다.',
+    referenceVideoSize: '1바이트 이상 32 MB 이하의 영상 파일을 선택하세요.',
     model: '모델',
     prompt: '프롬프트',
     promptPlaceholder: '만들고 싶은 이미지를 설명하세요…',
@@ -181,7 +188,7 @@ export const ko = {
     backToLogin: '계정 로그인으로 돌아가기',
     backToAccount: '현재 계정으로 돌아가기',
   },
-  history: {
+  history: { legacyNotice: '이 기기의 이전 기록은 계정에 할당되지 않았으며 현재 계정의 기록과 별도로 보관됩니다.', exportLegacy: '파일로 내보내기', legacyExportFailed: '이전 기록을 내보내지 못했습니다. 다시 시도하세요.',
     title: '생성 기록',
     inProgress: '생성 중',
     local: '로컬',
@@ -226,7 +233,7 @@ export const ko = {
     manageAccount: '계정 관리',
     loginAccount: '계정 연결',
   },
-  text: {
+  text: { interrupted: '텍스트 생성이 중단되었습니다. 다시 시도하세요.', upstreamUnavailable: '텍스트 서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도하세요.',
     title: '아이디어 작성',
     subtitle: '아이디어 정리, 카피 작성, 프롬프트 개선을 모델에 요청하세요.',
     newText: '새 텍스트',

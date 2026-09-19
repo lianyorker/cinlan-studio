@@ -316,6 +316,7 @@ export async function transitionCreativeJob(jobId: string, input: {
   resultCount?: number
   completed?: boolean
   releaseLease?: boolean
+  parameters?: Json
 }) {
   return creativeTransaction(async (client) => {
     const result = await client.query<JobRecord>(
@@ -323,7 +324,8 @@ export async function transitionCreativeJob(jobId: string, input: {
           SET status = $2,
               plan = COALESCE($3::jsonb, plan),
               prompt_compiled = COALESCE($4, prompt_compiled),
-              provider_task_id = COALESCE($5, provider_task_id),
+              provider_task_id = CASE WHEN $16 THEN $5 ELSE provider_task_id END,
+               parameters = parameters || COALESCE($15::jsonb, '{}'::jsonb),
               provider_request_id = COALESCE($6, provider_request_id),
               error_code = $7,
               error_message = $8,
@@ -339,7 +341,7 @@ export async function transitionCreativeJob(jobId: string, input: {
           AND status NOT IN ('COMPLETED','PARTIAL_SUCCESS','CANCELLED','FAILED','EXPIRED')
           AND NOT (status = 'CANCEL_REQUESTED' AND $2 <> 'CANCELLED')
         RETURNING *`,
-      [jobId, input.status, input.plan ? JSON.stringify(input.plan) : null, input.compiledPrompt ?? null, input.providerTaskId ?? null, input.providerRequestId ?? null, input.errorCode ?? null, input.errorMessage ?? null, input.nextRunAt ?? null, input.attemptDelta ?? 0, input.pollDelta ?? 0, input.resultCount ?? null, input.completed ?? false, input.releaseLease ?? true]
+      [jobId, input.status, input.plan ? JSON.stringify(input.plan) : null, input.compiledPrompt ?? null, input.providerTaskId ?? null, input.providerRequestId ?? null, input.errorCode ?? null, input.errorMessage ?? null, input.nextRunAt ?? null, input.attemptDelta ?? 0, input.pollDelta ?? 0, input.resultCount ?? null, input.completed ?? false, input.releaseLease ?? true, input.parameters ? JSON.stringify(input.parameters) : null, input.providerTaskId !== undefined]
     )
     if (!result.rows[0]) {
       const current = await client.query<{ status: CreativeJobStatus }>('SELECT status FROM creative_jobs WHERE id = $1', [jobId])
@@ -385,56 +387,32 @@ export async function createCreativeVersion(input: { ownerId: string; jobId: str
   return result.rows[0].id
 }
 
-export async function listCreativeJobs(ownerId: string, input: { type?: 'image'; active?: boolean; page?: number; pageSize?: number } = {}) {
-  const page = Math.max(1, input.page ?? 1)
-  const pageSize = Math.min(100, Math.max(1, input.pageSize ?? 24))
+export async function listCreativeJobs(ownerId: string, input: { type?: 'image' | 'video' | 'all'; model?: string; active?: boolean; page?: number; pageSize?: number } = {}) {
+  const page = Number.isFinite(input.page) ? Math.max(1, Math.floor(input.page!)) : 1
+  const pageSize = Number.isFinite(input.pageSize) ? Math.min(100, Math.max(1, Math.floor(input.pageSize!))) : 24
   const activeStatuses = ['CREATED','ANALYZING','READY','QUEUED','RUNNING','VALIDATING','CANCEL_REQUESTED']
-  const values: unknown[] = [ownerId, pageSize, (page - 1) * pageSize]
-  const activeClause = input.active ? `AND j.status = ANY($4::text[])` : ''
-  const activeCountClause = input.active ? `AND j.status = ANY($2::text[])` : ''
-  if (input.active) values.push(activeStatuses)
+  const filters = `j.owner_id = $1 AND j.deleted_at IS NULL
+    AND ($2::text IS NULL OR ($2 = 'video' AND j.mode = 'VIDEO') OR ($2 = 'image' AND j.mode <> 'VIDEO'))
+    AND ($3::text IS NULL OR j.model = $3)`
+  const values = [ownerId, input.type === 'all' ? null : input.type ?? null, input.model?.trim() || null]
+  const activeValues = [...values, input.active ? activeStatuses : null]
+  const activeFilter = 'AND ($4::text[] IS NULL OR j.status = ANY($4::text[]))'
   const [result, totalResult, workCountResult] = await Promise.all([
-    creativeQuery<JobRecord & { result_url: string | null }>(
-      `SELECT j.*,
-            '/api/v1/creative/assets/' || output.asset_id AS result_url
-       FROM creative_jobs j
-       LEFT JOIN LATERAL (
-         SELECT asset_id FROM creative_job_assets WHERE job_id = j.id AND role = 'output' ORDER BY ordinal LIMIT 1
-       ) output ON true
-      WHERE j.owner_id = $1
-        AND j.deleted_at IS NULL
-        ${activeClause}
-      ORDER BY j.created_at DESC LIMIT $2 OFFSET $3`,
+    creativeQuery<JobRecord>(
+      `SELECT j.* FROM creative_jobs j WHERE ${filters} ${activeFilter}
+       ORDER BY j.created_at DESC, j.id DESC LIMIT $5 OFFSET $6`,
+      [...activeValues, pageSize, (page - 1) * pageSize]
+    ),
+    creativeQuery<{ count: string }>(`SELECT count(*)::text AS count FROM creative_jobs j WHERE ${filters} ${activeFilter}`, activeValues),
+    creativeQuery<{ count: string }>(
+      `SELECT count(*)::text AS count FROM creative_job_assets ja
+         JOIN creative_jobs j ON j.id = ja.job_id JOIN creative_assets a ON a.id = ja.asset_id
+        WHERE ${filters} AND j.status IN ('COMPLETED','PARTIAL_SUCCESS')
+          AND ja.role = 'output' AND a.deleted_at IS NULL`,
       values
     ),
-    creativeQuery<{ count: string }>(
-      `SELECT count(*)::text AS count
-         FROM creative_jobs j
-        WHERE j.owner_id = $1
-          AND j.deleted_at IS NULL
-          ${activeCountClause}`,
-      input.active ? [ownerId, activeStatuses] : [ownerId]
-    ),
-    creativeQuery<{ count: string }>(
-      `SELECT count(*)::text AS count
-         FROM creative_job_assets ja
-         JOIN creative_jobs j ON j.id = ja.job_id
-         JOIN creative_assets a ON a.id = ja.asset_id
-        WHERE j.owner_id = $1
-          AND j.deleted_at IS NULL
-          AND j.status IN ('COMPLETED','PARTIAL_SUCCESS')
-          AND ja.role = 'output'
-          AND a.deleted_at IS NULL`,
-      [ownerId]
-    ),
   ])
-  return {
-    rows: result.rows,
-    total: Number(totalResult.rows[0]?.count ?? 0),
-    workCount: Number(workCountResult.rows[0]?.count ?? 0),
-    page,
-    pageSize,
-  }
+  return { rows: result.rows, total: Number(totalResult.rows[0]?.count ?? 0), workCount: Number(workCountResult.rows[0]?.count ?? 0), page, pageSize }
 }
 
 export async function softDeleteCreativeJob(ownerId: string, jobId: string) {
@@ -497,15 +475,19 @@ export async function resultUrlsForJob(jobId: string) {
 
 export async function creativeJobDto(job: JobRecord): Promise<CreativeJob> {
   const resultUrls = await resultUrlsForJob(job.id)
+  const parameters = { ...job.parameters }
+  delete parameters.provider_result_urls
+  delete parameters.provider_result_offset
   return {
     id: job.id,
     mode: job.mode,
+    type: job.mode === 'VIDEO' ? 'video' : 'image',
     status: job.status,
     model: job.model,
     prompt: job.prompt_original,
     compiled_prompt: job.prompt_compiled,
     plan: job.plan,
-    parameters: job.parameters,
+    parameters,
     provider_task_id: job.provider_task_id,
     result_url: resultUrls[0] ?? null,
     result_urls: resultUrls,
