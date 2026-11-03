@@ -12,8 +12,10 @@ const name = 'cinlan-studio-' + version
 const destination = join(root, 'build', 'releases', version)
 const stagingRoot = join(root, 'build', 'staging')
 await mkdir(stagingRoot, { recursive: true })
-await rm(destination, { recursive: true, force: true })
 await mkdir(destination, { recursive: true })
+assert.ok(!(await lstat(destination)).isSymbolicLink(), 'Release destination cannot be a symlink')
+// Windows may keep the directory open in Explorer; clear its contents without removing it.
+for (const entry of await readdir(destination)) await rm(join(destination, entry), { recursive: true, force: true })
 const staging = await mkdtemp(join(stagingRoot, 'package-' + version + '-'))
 const packageRoot = join(staging, name)
 const sources = ['app', 'components', 'lib', 'public', 'scripts', 'docs', 'db', 'deploy', 'package.json', 'package-lock.json', 'next.config.ts', 'tsconfig.json', 'postcss.config.mjs', 'tailwind.config.ts', 'middleware.ts', '.env.example', '.gitignore', 'LICENSE', 'README.md', 'README.zh.md', 'README.ja.md', 'README.ko.md', 'CHANGELOG.md']

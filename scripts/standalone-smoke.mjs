@@ -4,6 +4,7 @@ import { createServer } from 'node:net'
 import { resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
+const EXPECTED_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://api.fontshare.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.fontshare.com; img-src 'self' data: blob: https:; connect-src 'self' http://127.0.0.1:8188 http://localhost:8188; media-src 'self' data: blob: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://api.cinlan.online"
 
 function freePort() {
   return new Promise((resolvePort, reject) => {
@@ -57,7 +58,7 @@ child.stderr.on('data', (chunk) => output.push(chunk.toString()))
 try {
   const rootResponse = await waitForResponse(`http://127.0.0.1:${port}/`)
   const html = await rootResponse.text()
-  assert.equal(rootResponse.headers.get('content-security-policy'), "frame-ancestors 'self' https://api.cinlan.online")
+  assert.equal(rootResponse.headers.get('content-security-policy'), EXPECTED_CSP)
   assert.equal(rootResponse.headers.get('referrer-policy'), 'no-referrer')
   assert.match(html, /\/brand\/cinlan-mark\.png/)
 
@@ -77,7 +78,7 @@ try {
     body: '{}',
   })
   assert.equal(embed.status, 400)
-  assert.equal(embed.headers.get('content-security-policy'), "frame-ancestors 'self' https://api.cinlan.online")
+  assert.equal(embed.headers.get('content-security-policy'), EXPECTED_CSP)
 
   const localhostOrigin = await fetch(`http://127.0.0.1:${port}/api/v1/auth/embed`, {
     method: 'POST',

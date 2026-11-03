@@ -23,6 +23,7 @@ import { ModelLogo } from './model-visual'
 import { ComposerSelect } from './composer-select'
 import type { Dict } from '@/lib/i18n/en'
 import { CreativeActivity } from './creative-activity'
+import { generationFailureKind, generationFailureMessage, generationFailurePrefix, hasNoCompatibleAccountEvidence } from '@/lib/generation-failure'
 
 type Slot = {
   status: 'pending' | 'done' | 'error'
@@ -65,7 +66,6 @@ const BODY_KEY: Record<string, string> = {
 
 const POLL_MS = 2500
 const MAX_POLLS = 200
-const ACTIVITY_RESTORE_MS = 30 * 60 * 1000
 const LOCAL_IMAGE_SIZE = { width: 1024, height: 1024 }
 const BUILTIN_EXAMPLE_IMAGES = [
   '/inspiration/editorial-still-life.webp',
@@ -85,11 +85,6 @@ function isActiveCreativeJob(job: CreativeJob) {
   return ['CREATED', 'ANALYZING', 'READY', 'QUEUED', 'RUNNING', 'VALIDATING', 'CANCEL_REQUESTED'].includes(job.status)
 }
 
-function isRecentCreativeJob(job: CreativeJob) {
-  const updatedAt = Date.parse(job.updated_at)
-  return Number.isFinite(updatedAt) && Date.now() - updatedAt <= ACTIVITY_RESTORE_MS
-}
-
 interface GenerationSurfaceProps {
   model: Model
   onOpenPicker: () => void
@@ -103,7 +98,7 @@ export function GenerationSurface(props: GenerationSurfaceProps) {
 }
 
 function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseCloud }: GenerationSurfaceProps) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const { connected, ownerScope, refreshMe, localState, refreshLocal, creativeCore } = useStudio()
   const isVideo = model.type === 'video'
   const local = isLocalModel(model)
@@ -121,8 +116,17 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       return configured.flatMap((field) => {
         if (!isVideo && field.type === 'aspect_ratio') return []
         if (!(field.type in capabilityOptions) || !capabilities) return [field]
+
+        // An explicit provider quality enum is authoritative. This matters for
+        // gateways that use values such as `standard` instead of GPT Image's
+        // local low/medium/high fallback.
+        if (field.type === 'quality' && Array.isArray(field.options) && field.options.length > 0) {
+          const fallback = field.options.includes(field.default as string | number) ? field.default : field.options[0]
+          return [{ ...field, default: fallback }]
+        }
+
         const options = capabilityOptions[field.type] ?? []
-        if (!options.length) return []
+        if (!options.length) return [field]
         const fallback = options.includes(field.default as string | number) ? field.default : options[0]
         return [{ ...field, options, default: fallback }]
       })
@@ -137,8 +141,12 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
   const promptLimit = isVideo ? VIDEO_PROMPT_MAX_LENGTH : IMAGE_PROMPT_MAX_LENGTH
   const promptTooLong = prompt.trim().length > promptLimit
   const submitting = useRef(false)
+  const [retrySubmitting, setRetrySubmitting] = useState(false)
   const draftSequence = useRef(0)
-  const submittedDraft = useRef<{ text: string; sequence: number; generationId: number; images: string[]; video: string } | null>(null)
+  const submittedDraft = useRef<{ text: string; sequence: number; generationId: number; start: number; count: number; images: string[]; video: string } | null>(null)
+  const slotCursor = useRef(0)
+  const submissionRevision = useRef(0)
+  const [latestBatchStart, setLatestBatchStart] = useState(0)
   const previousOwnerScope = useRef(ownerScope)
   const [values, setValues] = useState<Record<string, string | number | boolean>>({})
   const [count, setCount] = useState(1)
@@ -166,6 +174,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
   const localGenerationId = useRef(0)
   const previousModelSlug = useRef<string | null>(null)
   const pollers = useRef<ReturnType<typeof setInterval>[]>([])
+  const retiredTasks = useRef(new Set<string>())
   const uploadCounts = useRef({ image: 0, video: 0 })
   const uploadController = useRef<AbortController | null>(null)
   const activityJobIdRef = useRef('')
@@ -203,7 +212,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
 
   // Reconcile catalog field updates without erasing an in-flight generation for the same model.
   useEffect(() => {
-    const modelChanged = previousModelSlug.current !== model.slug
+    const modelChanged = previousModelSlug.current !== model.slug || previousOwnerScope.current !== ownerScope
     previousModelSlug.current = model.slug
     const init: Record<string, string | number | boolean> = {}
     for (const f of fields) {
@@ -225,11 +234,22 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
     })
     setCount((current) => modelChanged ? 1 : Math.min(maxOutputs, current))
     if (!modelChanged) return
+    const pendingDraft = submittedDraft.current
+    if (pendingDraft && pendingDraft.sequence === draftSequence.current && previousOwnerScope.current === ownerScope) {
+      setPrompt((current) => current === '' ? pendingDraft.text : current)
+      if (!imageUrlsRef.current.length) setImageUrls(pendingDraft.images)
+      setVideoUrl((current) => current || pendingDraft.video)
+    }
+    setRetrySubmitting(false)
     localGenerationId.current += 1
     pollers.current.forEach(clearInterval)
     pollers.current = []
     for (const url of localObjectUrls.current) URL.revokeObjectURL(url)
     localObjectUrls.current.clear()
+    retiredTasks.current.clear()
+    slotCursor.current = 0
+    setLatestBatchStart(0)
+    submissionRevision.current += 1
     setSlots([])
     setCurrentCloudTasks([])
     setParentJobId(null)
@@ -277,6 +297,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
     if (!creativeCore.enabled || !connected || !ownerScope || local) return
     let alive = true
     const generationId = localGenerationId.current
+    const revision = submissionRevision.current
     const resumedPollers: ReturnType<typeof setInterval>[] = []
     let resumeTimer: ReturnType<typeof setTimeout> | undefined
     const type = isVideo ? 'video' : 'image'
@@ -285,14 +306,13 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       let page = 1
       for (;;) {
         const result = await api.creativeJobs(true, page, 100, type, model.slug)
-        if (!alive || generationId !== localGenerationId.current) return
+        if (!alive || generationId !== localGenerationId.current || revision !== submissionRevision.current) return
         active.push(...result.jobs.filter((job) => job.model === model.slug && (job.mode === 'VIDEO') === isVideo && isActiveCreativeJob(job)))
         if (!result.pagination.hasMore) break
         page += 1
       }
-      const recent = active.length ? [] : (await api.creativeJobs(false, 1, 24, type, model.slug)).jobs
-      if (!alive || generationId !== localGenerationId.current) return
-      const restored = active[0] ?? recent.find((job) => job.model === model.slug && (job.mode === 'VIDEO') === isVideo && isRecentCreativeJob(job))
+      if (!alive || generationId !== localGenerationId.current || revision !== submissionRevision.current) return
+      const restored = active[0]
       if (!restored) return
       const status = compatibleJobStatus(restored.status)
       activityJobIdRef.current = restored.id
@@ -318,10 +338,11 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
         jobsToPoll.push({ id: job.id, expectedCount, slotIndex, aspectRatio })
         slotIndex += expectedCount
       }
+      slotCursor.current = restoredSlots.length
       setCurrentCloudTasks(tasks)
       setSlots(restoredSlots)
       resumeTimer = setTimeout(() => {
-        if (!alive || generationId !== localGenerationId.current) return
+        if (!alive || generationId !== localGenerationId.current || revision !== submissionRevision.current) return
         for (const job of jobsToPoll) {
           resumedPollers.push(pollCreative(job.id, job.expectedCount, job.slotIndex, job.aspectRatio, tasks.find((task) => task.id === job.id)?.prompt))
         }
@@ -335,10 +356,36 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
   }, [connected, ownerScope, creativeCore.enabled, isVideo, local, maxOutputs, model.name, model.slug])
 
   const cost = creditCost(model, values, count)
-  const busy = slots.some((s) => s.status === 'pending')
+  const activeCloudWork = currentCloudTasks.some((task) => ['PENDING', 'IN_QUEUE', 'IN_PROGRESS', 'CANCEL_REQUESTED'].includes(task.status))
+  const busy = retrySubmitting || activeCloudWork || slots.some((s) => s.status === 'pending')
+  const composerBlocked = retrySubmitting || (local && busy)
   const settledCount = slots.filter((slot) => slot.status !== 'pending').length
   const failedCount = slots.filter((slot) => slot.status === 'error').length
-  const generationError = error || slots.find((slot) => slot.status === 'error')?.error || ''
+  const generationError = generationFailureMessage(error || slots.slice(latestBatchStart).find((slot) => slot.status === 'error')?.error || '', locale, {
+    noCompatibleAccounts: t.ws.noCompatibleAccounts,
+    groupImageDisabled: t.ws.groupImageDisabled,
+    fallbackUnknown: true,
+    preserve: [
+      t.ws.promptTooLong.replace('{count}', String(promptLimit)),
+      t.ws.uploadFailed,
+      t.ws.imageInputUnsupported,
+      t.ws.videoInputConflict,
+      t.ws.referenceImageLimit.replace('{count}', String(maxReferenceImages)),
+      t.ws.referenceImageFormat,
+      t.ws.referenceImageSize,
+      t.ws.referenceVideoSize,
+      t.ws.referenceImageRequired,
+      t.ws.referenceVideoRequired,
+      t.ws.failed,
+      t.ws.upstreamUnavailable,
+      t.ws.noCompatibleAccounts,
+      t.ws.groupImageDisabled,
+      t.connect.needKey,
+      t.connect.lowCredits,
+      t.creative.cancelled,
+      t.creative.expired,
+    ],
+  })
   const asksForMultipleImages = /(?:生成|制作|创建|给我).{0,6}(?:[2-9]|[一二三四五六七八九十])\s*(?:张|幅|个画面)/.test(prompt)
 
   function buildBody(promptOverride = prompt): Record<string, unknown> {
@@ -377,7 +424,8 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
         if (!signal.aborted) onNeedConnect()
         return ''
       }
-      setError(err instanceof ApiError ? err.message : t.ws.uploadFailed)
+      const rawMessage = err instanceof ApiError ? err.message : t.ws.uploadFailed
+      setError(err instanceof ApiError ? generationFailureMessage(rawMessage, locale, { groupImageDisabled: t.ws.groupImageDisabled, noCompatibleAccounts: t.ws.noCompatibleAccounts, fallbackUnknown: true, preserve: [t.ws.uploadFailed] }) : t.ws.uploadFailed)
       return ''
     }
   }
@@ -403,6 +451,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       return
     }
     setError('')
+    draftSequence.current += 1
     // Reserve the entire batch until all its URLs are visible in the composer.
     uploadCounts.current.image += files.length
     setUploading(true)
@@ -437,6 +486,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
     if (!signal || signal.aborted) return
     setError('')
     if (uploadCounts.current.video > 0) return
+    draftSequence.current += 1
     uploadCounts.current.video += 1
     setUploadingVideo(true)
     try {
@@ -473,7 +523,6 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       const status = res.status ?? 'IN_PROGRESS'
       const resultUrl = res.result_url ?? res.result_urls?.[0]
       if (creativeCore.enabled && res.persistent !== false) {
-        setParentJobId(null)
         if (!activityJobIdRef.current) {
           activityJobIdRef.current = res.id
           setActivityJobId(res.id)
@@ -505,6 +554,10 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       if (generationId !== localGenerationId.current) return
       setCurrentCloudTasks((prev) => prev.filter((task) => task.id !== temporaryTaskId))
       handleError(e, index)
+      if (ownerScope) {
+        await saveStudioHistory(ownerScope, { id: temporaryTaskId, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptOverride, status: 'FAILED', error: e instanceof Error ? e.message : t.ws.failed, createdAt: Date.now() }).catch(() => {})
+        if (generationId === localGenerationId.current) setRefreshToken((current) => current + 1)
+      }
     }
   }
 
@@ -528,7 +581,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       pollers.current = pollers.current.filter((poller) => poller !== interval)
     }
     const tick = async () => {
-      if (generationId !== localGenerationId.current) { stop(); return }
+      if (generationId !== localGenerationId.current || retiredTasks.current.has(id)) { stop(); return }
       if (running) return
       running = true
       polls += 1
@@ -540,7 +593,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
           return
         }
         const task = await api.task(id, isVideo ? 'video' : 'image', model.slug)
-        if (generationId !== localGenerationId.current) { stop(); return }
+        if (generationId !== localGenerationId.current || retiredTasks.current.has(id)) { stop(); return }
         failures = 0
         const urls = task.result_urls?.length ? task.result_urls : task.result_url ? [task.result_url] : []
         if (activityJobIdRef.current === id) setActivityStatus(task.status)
@@ -571,15 +624,17 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
         if (task.status === 'FAILED' || task.status === 'CANCELLED' || task.status === 'EXPIRED') {
           stop()
           const rawMessage = task.error || (task.status === 'CANCELLED' ? t.creative.cancelled : t.ws.failed)
-          const message = /no available compatible accounts|no available OpenAI accounts supporting model|pool=0/i.test(rawMessage)
-            ? t.ws.noCompatibleAccounts
-            : rawMessage
+          const message = /image generation is not enabled for this group/i.test(generationFailurePrefix(rawMessage))
+            ? t.ws.groupImageDisabled
+            : hasNoCompatibleAccountEvidence(rawMessage)
+              ? t.ws.noCompatibleAccounts
+              : generationFailureMessage(rawMessage, locale, { fallbackUnknown: true, preserve: [t.creative.cancelled, t.ws.failed] })
           updateSlotRange(slotStart, expectedCount, () => ({ status: 'error', error: message, aspectRatio }))
           setRefreshToken((current) => current + 1)
           void refreshMe()
         }
       } catch (pollError) {
-        if (generationId !== localGenerationId.current) { stop(); return }
+        if (generationId !== localGenerationId.current || retiredTasks.current.has(id)) { stop(); return }
         failures += 1
         if (failures >= 3) {
           stop()
@@ -598,24 +653,30 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
   }
 
   async function retryCreative(jobId: string) {
-    const generationId = ++localGenerationId.current
+    if (retrySubmitting || submitting.current) return
+    submitting.current = true
+    setRetrySubmitting(true)
+    const generationId = localGenerationId.current
+    submissionRevision.current += 1
     setError('')
-    pollers.current.forEach(clearInterval)
-    pollers.current = []
     try {
       const result = await api.retryCreativeJob(jobId)
       if (generationId !== localGenerationId.current) return
       const status = compatibleJobStatus(result.status)
       const expectedCount = Math.min(maxOutputs, Math.max(1, Number(result.parameters.count || 1)))
       const aspectRatio = imageAspectRatioValue(result.parameters.aspect_ratio)
-      setParentJobId(null)
       activityJobIdRef.current = result.id
       setActivityJobId(result.id)
       setActivityStatus(status)
-      setSlots(Array.from({ length: expectedCount }, () => ({ status: 'pending', aspectRatio })))
-      setCurrentCloudTasks([{ id: result.id, status, model: model.name, prompt: result.prompt, type: 'image', resultUrls: result.result_urls, expectedCount, slotIndex: 0, aspectRatio }])
+      const start = busy ? slotCursor.current : 0
+      if (start === 0) setSlots([])
+      slotCursor.current = start + expectedCount
+      setLatestBatchStart(start)
+      updateSlotRange(start, expectedCount, () => ({ status: 'pending', aspectRatio }))
+      setCurrentCloudTasks((current) => [...current.filter((task) => task.id !== jobId && task.id !== result.id), { id: result.id, status, model: result.model, prompt: result.prompt, type: isVideo ? 'video' : 'image', resultUrls: result.result_urls, expectedCount, slotIndex: start, aspectRatio }])
       setRefreshToken((current) => current + 1)
-      pollCreative(result.id, expectedCount, 0, aspectRatio, result.prompt)
+      pollCreative(result.id, expectedCount, start, aspectRatio, result.prompt)
+      return result.id
     } catch (retryError) {
       if (generationId !== localGenerationId.current) return
       const rawMessage = retryError instanceof ApiError ? retryError.message : t.ws.failed
@@ -623,19 +684,30 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
         ? t.connect.needKey
         : retryError instanceof ApiError && retryError.status === 402
           ? t.connect.lowCredits
+          : retryError instanceof ApiError && hasNoCompatibleAccountEvidence(rawMessage, retryError.code)
+            ? t.ws.noCompatibleAccounts
+          : retryError instanceof ApiError && generationFailureKind(rawMessage, retryError.code)
+            ? generationFailureMessage(rawMessage, locale, { code: retryError.code, groupImageDisabled: t.ws.groupImageDisabled, noCompatibleAccounts: t.ws.noCompatibleAccounts, fallbackUnknown: true, preserve: [t.ws.promptTooLong, t.ws.groupImageDisabled, t.ws.uploadFailed, t.ws.failed, t.creative.cancelled, t.creative.expired] })
+          : hasNoCompatibleAccountEvidence(rawMessage, retryError instanceof ApiError ? retryError.code : undefined)
+            ? t.ws.noCompatibleAccounts
           : retryError instanceof ApiError && retryError.status === 502
             ? t.ws.upstreamUnavailable
-            : /no available compatible accounts|no available OpenAI accounts supporting model|pool=0/i.test(rawMessage)
-              ? t.ws.noCompatibleAccounts
-              : rawMessage
+          : retryError instanceof ApiError
+            ? generationFailureMessage(rawMessage, locale, { groupImageDisabled: t.ws.groupImageDisabled, noCompatibleAccounts: t.ws.noCompatibleAccounts, fallbackUnknown: true, preserve: [t.ws.promptTooLong, t.ws.groupImageDisabled, t.ws.uploadFailed, t.ws.failed, t.creative.cancelled, t.creative.expired] })
+            : rawMessage
       setError(message)
       if (retryError instanceof ApiError && retryError.status === 401) void refreshMe().then(() => onNeedConnect())
       throw retryError
+    } finally {
+      if (generationId === localGenerationId.current) {
+        submitting.current = false
+        setRetrySubmitting(false)
+      }
     }
   }
 
   async function runCloudBatch(promptOverride: string, cloudTasks: CloudTask[], idempotencyKey: string, requestBody: Record<string, unknown>) {
-    await Promise.all(cloudTasks.map((task, index) => runOne(index, promptOverride, task.id, idempotencyKey, requestBody)))
+    await Promise.all(cloudTasks.map((task, index) => runOne(task.slotIndex ?? index, promptOverride, task.id, idempotencyKey, requestBody)))
   }
 
   async function runLocal(index: number, generationId: number, promptSnapshot: string) {
@@ -747,9 +819,14 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
         if (task.status === 'FAILED' || task.status === 'CANCELLED' || task.status === 'EXPIRED') {
           settle()
           setCurrentCloudTasks((prev) => prev.filter((task) => task.id !== id))
-          const message = task.error || (task.status === 'CANCELLED' ? t.creative.cancelled : task.status === 'EXPIRED' ? t.creative.expired : t.ws.failed)
+          const rawMessage = task.error || (task.status === 'CANCELLED' ? t.creative.cancelled : task.status === 'EXPIRED' ? t.creative.expired : t.ws.failed)
+          const message = /image generation is not enabled for this group/i.test(generationFailurePrefix(rawMessage))
+            ? t.ws.groupImageDisabled
+            : hasNoCompatibleAccountEvidence(rawMessage)
+              ? t.ws.noCompatibleAccounts
+              : generationFailureMessage(rawMessage, locale, { fallbackUnknown: true, preserve: [t.creative.cancelled, t.creative.expired, t.ws.failed] })
           setSlot(index, { status: 'error', error: message })
-          if (ownerScope) await saveStudioHistory(ownerScope, { id: `${model.slug}-${id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptSnapshot, status: 'FAILED', error: message, createdAt: Date.now() }).catch(() => {})
+          if (ownerScope) await saveStudioHistory(ownerScope, { id: `${model.slug}-${id}-${index}`, type: isVideo ? 'video' : 'image', source: 'cloud', model: model.name, prompt: promptSnapshot, status: 'FAILED', error: rawMessage, createdAt: Date.now() }).catch(() => {})
           void refreshMe()
         }
       }, POLL_MS)
@@ -768,27 +845,27 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       return
     }
     if (e instanceof ApiError && e.status === 402) {
-      setError(t.connect.lowCredits)
       setSlot(index, { status: 'error', error: t.connect.lowCredits })
       return
     }
-    if (e instanceof ApiError && e.status === 502) {
-      setError(t.ws.upstreamUnavailable)
-      setSlot(index, { status: 'error', error: t.ws.upstreamUnavailable })
-      return
-    }
     const rawMessage = e instanceof ApiError ? e.message : t.ws.failed
-    const message = /no available compatible accounts|no available OpenAI accounts supporting model|pool=0/i.test(rawMessage)
-      ? t.ws.noCompatibleAccounts
-      : rawMessage
-    if (/image generation is not enabled for this group/i.test(message)) {
+    if (e instanceof ApiError && /image generation is not enabled for this group/i.test(generationFailurePrefix(rawMessage))) {
       const reconnectMessage = t.ws.groupImageDisabled
-      setError(reconnectMessage)
       setSlot(index, { status: 'error', error: reconnectMessage })
       void refreshMe().finally(() => onNeedConnect('reauth'))
       return
     }
-    setError(message)
+    if (e instanceof ApiError && hasNoCompatibleAccountEvidence(rawMessage, e.code)) {
+      setSlot(index, { status: 'error', error: t.ws.noCompatibleAccounts })
+      return
+    }
+    if (e instanceof ApiError && e.status === 502) {
+      setSlot(index, { status: 'error', error: t.ws.upstreamUnavailable })
+      return
+    }
+    const message = e instanceof ApiError
+      ? generationFailureMessage(rawMessage, locale, { code: e.code, fallbackUnknown: true, preserve: [t.ws.promptTooLong, t.ws.groupImageDisabled, t.ws.uploadFailed, t.ws.failed, t.ws.referenceImageFormat, t.ws.referenceImageSize, t.ws.referenceVideoSize, t.creative.cancelled, t.creative.expired] })
+      : rawMessage
     setSlot(index, { status: 'error', error: message })
   }
 
@@ -796,9 +873,14 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
     const task = currentCloudTasks.find((item) => item.id === jobId)
     if (!task || !jobId.startsWith('job_')) return
     try {
+      const generationId = localGenerationId.current
       await api.cancelCreativeJob(jobId)
+      if (generationId !== localGenerationId.current) return
+      retiredTasks.current.add(jobId)
       setCurrentCloudTasks((current) => current.filter((item) => item.id !== jobId))
-      setSlot(task.slotIndex ?? 0, { status: 'error', error: t.creative.cancelled, aspectRatio: task.aspectRatio })
+      updateSlotRange(task.slotIndex ?? 0, task.expectedCount ?? 1, (index) => task.resultUrls?.[index]
+        ? { status: 'done', url: task.resultUrls[index], aspectRatio: task.aspectRatio }
+        : { status: 'error', error: t.creative.cancelled, aspectRatio: task.aspectRatio })
       if (activityJobIdRef.current === jobId) {
         const next = currentCloudTasks.find((item) => item.id !== jobId && ['PENDING', 'IN_QUEUE', 'IN_PROGRESS', 'CANCEL_REQUESTED'].includes(item.status))
         activityJobIdRef.current = next?.id ?? ''
@@ -807,7 +889,8 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       }
       setRefreshToken((current) => current + 1)
     } catch (cancelError) {
-      setError(cancelError instanceof ApiError ? cancelError.message : t.ws.failed)
+      const rawMessage = cancelError instanceof ApiError ? cancelError.message : t.ws.failed
+      setError(cancelError instanceof ApiError ? generationFailureMessage(rawMessage, locale, { fallbackUnknown: true, preserve: [t.ws.failed] }) : t.ws.failed)
       throw cancelError
     }
   }
@@ -815,7 +898,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
   function generate(promptOverride?: string) {
     const nextPrompt = (promptOverride ?? prompt).trim()
     if (!local && (!connected || !ownerScope)) return onNeedConnect()
-    if (!nextPrompt || busy || submitting.current || uploadCounts.current.image > 0 || uploadCounts.current.video > 0) return
+    if (!nextPrompt || composerBlocked || submitting.current || uploadCounts.current.image > 0 || uploadCounts.current.video > 0) return
     if (nextPrompt.length > promptLimit) { setError(t.ws.promptTooLong.replace('{count}', String(promptLimit))); return }
     if (needsImage && !imageUrls.length) { setError(t.ws.referenceImageRequired); return }
     if (needsVideo && !videoUrl) { setError(t.ws.referenceVideoRequired); return }
@@ -825,25 +908,31 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       catch (validationError) { setError(validationError instanceof Error ? validationError.message : t.ws.failed); return }
     }
     setError('')
-    if (promptOverride !== undefined) {
-      draftSequence.current += 1
-      setPrompt(promptOverride)
-    }
+    draftSequence.current += 1
+    submissionRevision.current += 1
+    setPrompt('')
     submitting.current = true
     setActivityJobId('')
     activityJobIdRef.current = ''
     setActivityStatus('PENDING')
-    pollers.current.forEach(clearInterval)
-    pollers.current = []
-    setCurrentCloudTasks([])
-    const generationId = ++localGenerationId.current
-    submittedDraft.current = { text: promptOverride ?? prompt, sequence: draftSequence.current, generationId, images: [...imageUrlsRef.current], video: videoUrl }
+    const generationId = localGenerationId.current
+    const start = busy ? slotCursor.current : 0
+    slotCursor.current = start + count
+    setLatestBatchStart(start)
+    if (!busy) {
+      setSlots([])
+      setCurrentCloudTasks([])
+    }
+    submittedDraft.current = { text: promptOverride ?? prompt, sequence: draftSequence.current, generationId, start, count, images: [...imageUrlsRef.current], video: videoUrl }
+    setImageUrls([])
+    setVideoUrl('')
+    setParentJobId(null)
     if (local) {
       for (const url of localObjectUrls.current) URL.revokeObjectURL(url)
       localObjectUrls.current.clear()
     }
     const requestedAspectRatio = imageAspectRatioValue(requestBody.aspectRatio ?? requestBody.aspect_ratio)
-    setSlots(Array.from({ length: count }, () => ({ status: 'pending', aspectRatio: requestedAspectRatio })))
+    updateSlotRange(start, count, () => ({ status: 'pending', aspectRatio: requestedAspectRatio }))
     const cloudTaskCount = count
     const cloudTasks: CloudTask[] = local ? [] : Array.from({ length: cloudTaskCount }, (_, index) => ({
       id: `pending-${Date.now()}-${index}`,
@@ -853,32 +942,35 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       type: isVideo ? 'video' : 'image',
       resultUrls: [],
       expectedCount: 1,
-      slotIndex: index,
+      slotIndex: start + index,
       aspectRatio: requestedAspectRatio,
     }))
     if (!local) {
-      setCurrentCloudTasks(cloudTasks)
+      setCurrentCloudTasks((current) => [...current, ...cloudTasks])
       setAttachmentMenuOpen(false)
     }
     if (local) {
-      for (let i = 0; i < count; i++) void runLocal(i, generationId, nextPrompt)
+      for (let i = 0; i < count; i++) void runLocal(start + i, generationId, nextPrompt)
     } else {
       void runCloudBatch(nextPrompt, cloudTasks, globalThis.crypto.randomUUID(), requestBody)
     }
+    queueMicrotask(() => { if (generationId === localGenerationId.current) submitting.current = false })
   }
 
   useEffect(() => {
-    if (!slots.length || slots.some((slot) => slot.status === 'pending')) return
-    submitting.current = false
     const draft = submittedDraft.current
     if (!draft || draft.generationId !== localGenerationId.current) return
+    const batchSlots = slots.slice(draft.start, draft.start + draft.count)
+    if (batchSlots.length !== draft.count || batchSlots.some((slot) => slot.status === 'pending')) return
+    if (currentCloudTasks.some((task) => task.slotIndex !== undefined && task.slotIndex >= draft.start && task.slotIndex < draft.start + draft.count
+      && ['PENDING', 'IN_QUEUE', 'IN_PROGRESS', 'CANCEL_REQUESTED'].includes(task.status))) return
     submittedDraft.current = null
-    if (slots.some((slot) => slot.status === 'error')) return
-    if (draft.sequence === draftSequence.current) setPrompt((current) => current === draft.text ? '' : current)
-    if (imageUrlsRef.current.length === draft.images.length && imageUrlsRef.current.every((url, index) => url === draft.images[index])) setImageUrls([])
-    setVideoUrl((current) => current === draft.video ? '' : current)
-    setParentJobId(null)
-  }, [slots])
+    if (batchSlots.some((slot) => slot.status === 'error') && draft.sequence === draftSequence.current) {
+      setPrompt((current) => current === '' ? draft.text : current)
+      if (!imageUrlsRef.current.length) setImageUrls(draft.images)
+      setVideoUrl((current) => current || draft.video)
+    }
+  }, [slots, currentCloudTasks])
 
   useEffect(() => {
     if (connected) setError((current) => current === t.connect.needKey ? '' : current)
@@ -905,14 +997,21 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
               : undefined
           }
           refreshToken={refreshToken}
-          onRetry={creativeCore.enabled && !local && !busy ? retryCreative : undefined}
+          onRetry={creativeCore.enabled && !local && !retrySubmitting ? retryCreative : undefined}
           onCancel={creativeCore.enabled && !local ? cancelCreativeTask : undefined}
-          onRemoved={(jobId) => setCurrentCloudTasks((current) => current.filter((task) => task.id !== jobId))}
-          onContinueEdit={canUploadImages && !busy && !uploading && !uploadingVideo ? ({ jobId, resultUrl }) => {
+          onRemoved={(jobId) => {
+            setCurrentCloudTasks((current) => current.filter((task) => task.id !== jobId))
+            if (activityJobIdRef.current === jobId) {
+              activityJobIdRef.current = ''
+              setActivityJobId('')
+              if (!busy) { slotCursor.current = 0; setLatestBatchStart(0); setSlots([]); setError('') }
+            }
+          }}
+          onContinueEdit={canUploadImages && !composerBlocked && !uploading && !uploadingVideo ? ({ jobId, resultUrl }) => {
+            draftSequence.current += 1
             setImageUrls([resultUrl])
             setParentJobId(jobId)
             setPrompt('')
-            setSlots([])
             setError('')
             requestAnimationFrame(() => promptRef.current?.focus())
           } : undefined}
@@ -923,6 +1022,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
       <div className="composer-dock pointer-events-none relative shrink-0 max-w-full px-3 pb-3 sm:px-4 sm:pb-5">
         {creativeCore.enabled && activityJobId && (
           <CreativeActivity
+            key={activityJobId}
             jobId={activityJobId}
             status={activityStatus}
             onStatusChange={(status) => {
@@ -940,7 +1040,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
               className={`flex min-h-8 max-w-full items-center gap-2 rounded-full border px-3 py-1.5 text-xs shadow-sm ${generationError && !busy ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/70 dark:text-red-200' : 'border-neutral-200 bg-white/95 text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900/95 dark:text-neutral-300'}`}
             >
               {busy && <span className="h-3.5 w-3.5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" />}
-              <span className="truncate">{generationNotice}</span>
+              <span className="truncate" title={generationNotice}>{generationNotice}</span>
             </div>
           </div>
         )}
@@ -950,7 +1050,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
           <div className="px-4 pt-3">
             <textarea
               ref={promptRef}
-              rows={3}
+              rows={2}
               value={prompt}
               onChange={(e) => { draftSequence.current += 1; setPrompt(e.target.value) }}
               aria-invalid={promptTooLong}
@@ -962,11 +1062,11 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
                 }
               }}
               placeholder={t.ws.promptPlaceholder}
-              className="min-h-20 w-full resize-none bg-transparent py-1 text-[15px] leading-6 outline-none placeholder:text-neutral-400"
+              className="max-h-40 min-h-12 w-full resize-none bg-transparent py-1 text-[15px] leading-6 outline-none placeholder:text-neutral-400"
             />
           </div>
 
-          <div className="flex min-w-0 max-w-full items-center gap-2 px-3 pb-3 pt-2">
+          <div className="flex min-w-0 max-w-full items-center gap-2 px-3 pb-2 pt-1">
             <div className="flex shrink-0 items-center gap-1.5">
               {!local && (
                 <div className="relative shrink-0">
@@ -981,17 +1081,18 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
                   )}
                 </div>
               )}
+              {!local && !isVideo && imageUrls.length > 0 && <span className="max-w-24 truncate text-[10px] text-neutral-500" title={t.ws.referenceEdit}>{t.ws.referenceEdit}</span>}
               {!local && imageUrls.map((imageUrl, index) => (
                 <div key={`${imageUrl.slice(0, 32)}-${index}`} data-testid="reference-image-preview" className="group/img relative grid h-8 w-8 shrink-0 place-items-center overflow-hidden rounded-md border border-neutral-200 bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-900">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={thumbUrl(imageUrl, 128)} alt={`${t.ws.removeReferenceImage} ${index + 1}`} decoding="async" width={32} height={32} className="h-full w-full object-cover" />
-                  <button type="button" onClick={() => { setImageUrls((current) => current.filter((_, itemIndex) => itemIndex !== index)); setParentJobId(null) }} className="absolute inset-0 grid place-items-center bg-black/50 text-white opacity-0 transition group-hover/img:opacity-100 focus:opacity-100" aria-label={`${t.ws.removeReferenceImage} ${index + 1}`}>×</button>
+                  <button type="button" onClick={() => { draftSequence.current += 1; setImageUrls((current) => current.filter((_, itemIndex) => itemIndex !== index)); setParentJobId(null) }} className="absolute inset-0 grid place-items-center bg-black/50 text-white opacity-0 transition group-hover/img:opacity-100 focus:opacity-100" aria-label={`${t.ws.removeReferenceImage} ${index + 1}`}>×</button>
                 </div>
               ))}
               {hasVideoField && videoUrl && (
               <div className="group/vid relative grid h-8 w-8 shrink-0 place-items-center overflow-hidden rounded-md border border-neutral-200 bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-900">
                 <video src={videoUrl} className="h-full w-full object-cover" muted playsInline />
-                <button type="button" onClick={() => setVideoUrl('')} className="absolute inset-0 grid place-items-center bg-black/50 text-white opacity-0 transition group-hover/vid:opacity-100" aria-label={t.ws.removeReferenceVideo}>×</button>
+                <button type="button" onClick={() => { draftSequence.current += 1; setVideoUrl('') }} className="absolute inset-0 grid place-items-center bg-black/50 text-white opacity-0 transition group-hover/vid:opacity-100" aria-label={t.ws.removeReferenceVideo}>×</button>
               </div>
               )}
             </div>
@@ -1027,7 +1128,7 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
               )
             )}
 
-              {creativeCore.enabled && !isVideo && !local && (
+              {creativeCore.enabled && creativeCore.planner_enabled && !isVideo && !local && (
                 <ComposerSelect
                   value={analysisMode}
                   options={['standard', 'deep']}
@@ -1038,19 +1139,20 @@ function GenerationSurfaceContent({ model, onOpenPicker, onNeedConnect, onUseClo
               )}
 
               {!isVideo && <div className="flex h-8 shrink-0 items-center overflow-hidden rounded-full border border-neutral-200 bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-950">
-              <button type="button" onClick={() => setCount((c) => Math.max(1, c - 1))} disabled={count === 1 || busy} title={t.ws.decreaseCount} aria-label={t.ws.decreaseCount} className="grid h-full w-7 place-items-center text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-25 dark:hover:bg-neutral-800 dark:hover:text-white"><IconMinus className="h-3 w-3" /></button>
+              <button type="button" onClick={() => setCount((c) => Math.max(1, c - 1))} disabled={count === 1 || composerBlocked} title={t.ws.decreaseCount} aria-label={t.ws.decreaseCount} className="grid h-full w-7 place-items-center text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-25 dark:hover:bg-neutral-800 dark:hover:text-white"><IconMinus className="h-3 w-3" /></button>
               <span className="min-w-10 px-1 text-center text-xs font-medium tabular-nums">{count} {t.ws.imageCountUnit}</span>
-              <button type="button" onClick={() => setCount((c) => Math.min(maxOutputs, c + 1))} disabled={count === maxOutputs || busy} title={t.ws.increaseCount} aria-label={t.ws.increaseCount} className="grid h-full w-7 place-items-center text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-25 dark:hover:bg-neutral-800 dark:hover:text-white"><IconPlus className="h-3 w-3" /></button>
+              <button type="button" onClick={() => setCount((c) => Math.min(maxOutputs, c + 1))} disabled={count === maxOutputs || composerBlocked} title={t.ws.increaseCount} aria-label={t.ws.increaseCount} className="grid h-full w-7 place-items-center text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-25 dark:hover:bg-neutral-800 dark:hover:text-white"><IconPlus className="h-3 w-3" /></button>
               </div>}
               {!busy && (local || cost != null) && <span className="px-1 text-[11px] font-medium text-neutral-400">{local ? t.local.free : cost}</span>}
             </div>
-            <button type="button" onClick={() => generate()} disabled={busy || uploading || uploadingVideo || !prompt.trim() || promptTooLong} title={uploading || uploadingVideo ? t.ws.uploadingAttachments : busy ? `${t.ws.generating} ${settledCount}/${slots.length}` : t.ws.generate} aria-label={busy ? t.ws.generating : t.ws.generate} className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-neutral-900 text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:bg-neutral-300 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 dark:disabled:bg-neutral-700">
-              {busy ? <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" /> : <IconArrowUp className="h-4 w-4" />}
+            <span id={promptHelpId} data-testid="generation-prompt-length" role={promptTooLong ? 'alert' : undefined} title={promptTooLong ? t.ws.promptTooLong.replace('{count}', String(promptLimit)) : undefined} className={`shrink-0 text-[10px] leading-none tabular-nums ${promptTooLong ? 'text-red-500' : 'text-neutral-400'}`}>
+              {prompt.trim().length.toLocaleString()} / {promptLimit.toLocaleString()}
+            </span>
+            <button type="button" onClick={() => generate()} disabled={composerBlocked || uploading || uploadingVideo || !prompt.trim() || promptTooLong} title={uploading || uploadingVideo ? t.ws.uploadingAttachments : composerBlocked ? `${t.ws.generating} ${settledCount}/${slots.length}` : t.ws.generate} aria-label={composerBlocked ? t.ws.generating : t.ws.generate} className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-neutral-900 text-white transition hover:bg-neutral-700 disabled:cursor-not-allowed disabled:bg-neutral-300 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200 dark:disabled:bg-neutral-700">
+              {composerBlocked ? <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" /> : <IconArrowUp className="h-4 w-4" />}
             </button>
           </div>
-          <p id={promptHelpId} data-testid="generation-prompt-length" role={promptTooLong ? 'alert' : undefined} className={`px-4 pb-2 text-right text-[11px] tabular-nums ${promptTooLong ? 'text-red-500' : 'text-neutral-400'}`}>
-            {promptTooLong ? `${t.ws.promptTooLong.replace('{count}', String(promptLimit))} ` : ''}{prompt.trim().length.toLocaleString()} / {promptLimit.toLocaleString()}
-          </p>
+          {promptTooLong && <p role="alert" className="px-4 pb-2 text-xs text-red-500">{t.ws.promptTooLong.replace('{count}', String(promptLimit))}</p>}
           {asksForMultipleImages && !busy && !generationError && slots.length === 0 && (
             <p role="note" className="border-t border-amber-100 bg-amber-50 px-4 py-2 text-xs text-amber-700 dark:border-amber-950 dark:bg-amber-950/20 dark:text-amber-300">{t.ws.multipleImageHint}</p>
           )}

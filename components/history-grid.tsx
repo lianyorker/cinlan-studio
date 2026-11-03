@@ -10,6 +10,7 @@ import { LOCAL_HISTORY_CHANGED_EVENT } from '@/lib/local/history-events'
 import { countLegacyStudioHistory, deleteStudioHistory, exportLegacyStudioHistory, listStudioHistory, type StudioHistoryRecord } from '@/lib/local/studio-history'
 import { copyToClipboard } from '@/lib/clipboard'
 import { imageAspectRatioValue } from '@/lib/image-aspect-ratio'
+import { generationFailureMessage } from '@/lib/generation-failure'
 import type { CloudGeneration, GenStatus } from '@/lib/types'
 import { IconCheck, IconCopy, IconDownload, IconPlay, IconRetry, IconX } from './icons'
 import { MarkdownContent } from './markdown-content'
@@ -75,10 +76,6 @@ function historyKey(item: Pick<HistoryItem, 'id' | 'type'>) {
   return `${item.type}:${item.id}`
 }
 
-function modelKey(model: string) {
-  return model.toLowerCase().replace(/[^a-z0-9]+/g, '')
-}
-
 interface HistoryGridProps {
   modelType: 'image' | 'video' | 'all'
   currentCloudTasks?: Array<{ id: string; status: string; model: string; prompt?: string; type?: 'image' | 'video'; resultUrls?: string[]; expectedCount?: number; aspectRatio?: number; error?: string }>
@@ -86,7 +83,7 @@ interface HistoryGridProps {
   refreshToken: number
   empty?: ReactNode
   onContinueEdit?: (item: { jobId: string; resultUrl: string }) => void
-  onRetry?: (jobId: string) => Promise<void>
+  onRetry?: (jobId: string) => Promise<void | string>
   onCancel?: (jobId: string) => Promise<void>
   onRemoved?: (jobId: string) => void
 }
@@ -116,6 +113,8 @@ function AccountHistoryGrid({
   const [modal, setModal] = useState<HistoryItem | null>(null)
   const [copied, setCopied] = useState(false)
   const [retryingId, setRetryingId] = useState('')
+  const retryingRef = useRef(false)
+  const [supersededIds, setSupersededIds] = useState<string[]>([])
   const [cancellingId, setCancellingId] = useState('')
   const [removingId, setRemovingId] = useState('')
   const [serverWorkCount, setServerWorkCount] = useState<number | null>(null)
@@ -317,7 +316,7 @@ function AccountHistoryGrid({
           createdAt: stored?.createdAt ?? now,
           serverBacked: stored?.serverBacked || task.id.startsWith('job_'),
           aspectRatio: task.aspectRatio ?? stored?.aspectRatio,
-          error: task.error || stored?.error,
+          error: isPending(task.status as GenStatus) ? undefined : task.error,
         })
       }
     }
@@ -328,35 +327,25 @@ function AccountHistoryGrid({
     const ordered = Array.from(merged.values())
       .filter((item) => modelType === 'all' || item.mediaType === modelType)
       .sort((a, b) => b.createdAt - a.createdAt)
-    const newerAttempts = new Map<string, string>()
-    const visibleFailures = new Map<string, string>()
-    return ordered.filter((item) => {
-      if (item.status === 'CANCELLED') return false
-      if (!item.serverBacked) return true
-      const signature = `${item.mediaType}\u0000${modelKey(item.model)}\u0000${item.prompt || ''}`
-      const attemptId = item.jobId || item.id
-      const failed = !hasRenderableContent(item) && (item.status === 'FAILED' || item.status === 'PARTIAL_SUCCESS' || item.status === 'EXPIRED')
-      if (failed) {
-        const newerAttempt = newerAttempts.get(signature)
-        const visibleFailure = visibleFailures.get(signature)
-        if ((newerAttempt && newerAttempt !== attemptId) || (visibleFailure && visibleFailure !== attemptId)) return false
-        visibleFailures.set(signature, attemptId)
-        return true
-      }
-      if (!newerAttempts.has(signature)) newerAttempts.set(signature, attemptId)
-      return true
-    })
-  }, [currentCloudTasks, items, localInProgress, modelType, ownerScope, removingId, t.local.badge])
+    return ordered.filter((item) => item.status !== 'CANCELLED' && !supersededIds.includes(item.jobId || item.id))
+  }, [currentCloudTasks, items, localInProgress, modelType, ownerScope, removingId, supersededIds, t.local.badge])
   const retry = async (item: HistoryItem) => {
-    if (!onRetry || !item.serverBacked || retryingId) return
+    if (!onRetry || !item.serverBacked || retryingRef.current) return
     const jobId = item.jobId || item.id
+    retryingRef.current = true
     setRetryingId(jobId)
     try {
-      await onRetry(jobId)
+      const replacementId = await onRetry(jobId)
+      if (!active.current) return
+      if (replacementId && replacementId !== jobId) {
+        setSupersededIds((current) => [...current, jobId])
+      }
+      await loadHistory()
     } catch {
       // GenerationSurface exposes the request error above the composer.
     } finally {
-      setRetryingId('')
+      retryingRef.current = false
+      if (active.current) setRetryingId('')
     }
   }
   const cancel = async (item: HistoryItem) => {
@@ -456,7 +445,7 @@ function AccountHistoryGrid({
       </div>}
       {!visible.length ? (empty ?? <div className="rounded-lg border border-dashed border-neutral-200 py-16 text-center text-sm text-neutral-400 dark:border-neutral-800">{t.history.empty}</div>) : <>
         {taskItems.length > 0 && <div data-testid="history-task-list" className="mb-5 grid gap-2 md:grid-cols-2">
-          {taskItems.map((item) => <HistoryTask key={historyKey(item)} item={item} retrying={retryingId === (item.jobId || item.id)} cancelling={cancellingId === (item.jobId || item.id)} removing={removingId === (item.jobId || item.id)} onRetry={onRetry && item.serverBacked && (item.status === 'FAILED' || item.status === 'EXPIRED') ? () => void retry(item) : undefined} onCancel={onCancel && item.serverBacked && isPending(item.status) ? () => void cancel(item) : undefined} onRemove={!isPending(item.status) && !jobsWithWorks.has(item.jobId || item.id) ? () => void removeOne(item) : undefined} t={t} />)}
+          {taskItems.map((item) => <HistoryTask key={historyKey(item)} item={item} retrying={Boolean(retryingId)} cancelling={cancellingId === (item.jobId || item.id)} removing={removingId === (item.jobId || item.id)} onRetry={onRetry && item.serverBacked && (item.status === 'FAILED' || item.status === 'EXPIRED') ? () => void retry(item) : undefined} onCancel={onCancel && item.serverBacked && isPending(item.status) ? () => void cancel(item) : undefined} onRemove={!isPending(item.status) && !jobsWithWorks.has(item.jobId || item.id) ? () => void removeOne(item) : undefined} t={t} />)}
         </div>}
         {workItems.length > 0 && <>
           <div data-testid="history-gallery" className="history-gallery">
@@ -478,7 +467,9 @@ function AccountHistoryGrid({
 }
 
 function HistoryTask({ item, retrying, cancelling, removing, onRetry, onCancel, onRemove, t }: { item: HistoryItem; retrying: boolean; cancelling: boolean; removing: boolean; onRetry?: () => void; onCancel?: () => void; onRemove?: () => void; t: Dict }) {
+  const { locale } = useI18n()
   const pending = isPending(item.status)
+  const failure = generationFailureMessage(item.error || t.history.failed, locale, { noCompatibleAccounts: t.ws.noCompatibleAccounts, groupImageDisabled: t.ws.groupImageDisabled, fallbackUnknown: true })
   return <div data-history-key={historyKey(item)} data-task-aspect-ratio={item.aspectRatio || undefined} className={`relative flex min-h-16 min-w-0 items-center gap-3 overflow-hidden rounded-lg bg-neutral-50 px-3 py-2.5 dark:bg-neutral-900 ${pending ? 'creative-pending-card' : ''}`}>
     <span className={`h-2 w-2 shrink-0 rounded-full ${pending ? 'animate-pulse bg-neutral-500' : 'bg-red-500'}`} />
     <div className="min-w-0 flex-1">
@@ -486,10 +477,10 @@ function HistoryTask({ item, retrying, cancelling, removing, onRetry, onCancel, 
         <span className={`shrink-0 text-xs font-medium ${pending ? 'text-neutral-700 dark:text-neutral-200' : 'text-red-600 dark:text-red-300'}`}>{pending ? t.history.generating : t.history.failed}</span>
         <span className="truncate text-[11px] text-neutral-400">{item.model}</span>
       </div>
-      <p className={`mt-1 truncate text-xs ${pending ? 'text-neutral-500' : 'text-red-600/80 dark:text-red-300/80'}`}>{pending ? item.prompt : item.error || item.prompt || t.history.failed}</p>
+      <p title={pending ? item.prompt || undefined : `${item.model}: ${failure}`} className={`mt-1 truncate text-xs ${pending ? 'text-neutral-500' : 'text-red-600/80 dark:text-red-300/80'}`}>{pending ? item.prompt : failure}</p>
     </div>
     <div className="flex shrink-0 items-center gap-1">
-      {!pending && onRetry && <button type="button" onClick={onRetry} disabled={retrying} className="inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-neutral-600 transition hover:bg-neutral-200 hover:text-neutral-900 disabled:opacity-50 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"><IconRetry className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />{retrying ? t.history.retrying : t.history.retry}</button>}
+      {!pending && onRetry && <button type="button" onClick={onRetry} title={`${t.history.retry} · ${item.model}`} disabled={retrying} className="inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-neutral-600 transition hover:bg-neutral-200 hover:text-neutral-900 disabled:opacity-50 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"><IconRetry className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />{retrying ? t.history.retrying : t.history.retry}</button>}
       {pending && onCancel && <button type="button" data-testid="cancel-creative-job" onClick={onCancel} disabled={cancelling || item.status === 'CANCEL_REQUESTED'} title={cancelling ? t.creative.cancelling : t.creative.cancel} aria-label={cancelling ? t.creative.cancelling : t.creative.cancel} className="grid h-8 w-8 place-items-center rounded-full text-neutral-500 transition hover:bg-neutral-200 hover:text-neutral-900 disabled:opacity-50 dark:hover:bg-neutral-800 dark:hover:text-white"><IconX className="h-3.5 w-3.5" /></button>}
       {!pending && onRemove && <button type="button" data-testid="delete-creative-job" onClick={onRemove} disabled={removing} title={t.history.delete} aria-label={t.history.delete} className="grid h-8 w-8 place-items-center rounded-full text-neutral-400 transition hover:bg-neutral-200 hover:text-red-600 disabled:opacity-50 dark:hover:bg-neutral-800 dark:hover:text-red-300"><IconX className="h-3.5 w-3.5" /></button>}
     </div>
@@ -522,7 +513,7 @@ function hasRenderableContent(item: HistoryItem) {
 }
 
 function isTaskItem(item: HistoryItem) {
-  return isPending(item.status) || !hasRenderableContent(item)
+  return !hasRenderableContent(item)
 }
 
 function displayRatio(item: HistoryItem) {

@@ -12,7 +12,7 @@ import {
 } from '../studio-config'
 import { creativeCoreConfigured } from './config'
 import { creativeQuery, creativeTransaction } from './db'
-import { CreativeCoreError } from './errors'
+import { CreativeCoreError, noCompatibleAccounts } from './errors'
 import { creativeOwnerIdentity, openCreativeCredential, sealCreativeCredential } from './identity'
 import { upsertCreativeOwner } from './repository'
 
@@ -327,7 +327,7 @@ export async function resolveStudioCredential(session: StudioSession, capability
 }
 
 export function providerCredentialRejected(error: unknown) {
-  if (!(error instanceof Sub2ApiError)) return false
+  if (!(error instanceof Sub2ApiError) || error.retryable === false || noCompatibleAccounts(error)) return false
   return error.status === 401
     || error.status === 403
     || /KEY_(?:NOT_FOUND|DISABLED|REVOKED)|invalid api key|api key.*(?:invalid|disabled|revoked)/i.test(`${error.code || ''} ${error.message}`)
@@ -382,4 +382,8 @@ export async function storedStudioCredential(ownerId: string, credentialId: stri
   if (!record) throw new CreativeCoreError(503, 'STUDIO_CREDENTIAL_UNAVAILABLE', 'Studio provider credential was not found')
   await ensureGroupAvailable(await storedIdentitySession(ownerId), ownerId, Number(record.group_id))
   return resolvedCredential(record)
+}
+
+export async function resolveStoredStudioCredential(ownerId: string, capability: StudioCapability, model: string) {
+  return resolveStudioCredential(await storedIdentitySession(ownerId), capability, model)
 }

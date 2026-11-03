@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { Sub2ApiError } from '../sub2api'
-import { CreativeCoreError } from './errors'
+import { CreativeCoreError, noCompatibleAccounts } from './errors'
 import { VideoCapabilityError, VideoCapabilityConfigurationError } from '@/lib/video-capabilities'
 
 function sanitizeUpstreamMessage(error: Sub2ApiError) {
@@ -10,6 +10,9 @@ function sanitizeUpstreamMessage(error: Sub2ApiError) {
 }
 
 export function creativeErrorResponse(error: unknown) {
+  if ((error instanceof Sub2ApiError || error instanceof CreativeCoreError) && noCompatibleAccounts(error)) {
+    return NextResponse.json({ message: error.message, code: 'NO_COMPATIBLE_ACCOUNTS' }, { status: error.status })
+  }
   if (error instanceof CreativeCoreError || error instanceof VideoCapabilityError || error instanceof VideoCapabilityConfigurationError) {
     return NextResponse.json({ message: error.message, code: error.code }, { status: error.status })
   }

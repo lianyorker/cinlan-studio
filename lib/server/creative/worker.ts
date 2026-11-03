@@ -5,12 +5,14 @@ import { Sub2ApiError } from '../sub2api'
 import { creativeAssetBytes, storeCreativeResult, storeCreativeVideoResult } from './assets'
 import { requestProviderVideo } from './video-provider'
 import { validateStoredVideoInput } from './video-input'
-import { CreativeCoreError } from './errors'
+import { CreativeCoreError, noCompatibleAccounts } from './errors'
+import { requestedImageOutput } from './image-output'
 import { openCreativeCredential } from './identity'
 import { compileCreativePrompt, createCreativePlan } from './planner'
 import { requestProviderImage, type ProviderReference } from './provider'
 import { resolveModelCapabilities } from './capabilities'
-import { creativeInProcessWorkerEnabled } from './config'
+import { creativeInProcessWorkerEnabled, creativePlannerConfig, creativeWorkerConfig } from './config'
+import { runCreativeWorkerLoop } from './worker-loop'
 import {
   attachJobAsset,
   claimCreativeJobs,
@@ -27,6 +29,7 @@ import {
   providerCredentialRejected,
   rotateStoredStudioCredential,
   storedStudioCredential,
+  resolveStoredStudioCredential,
   type StudioProviderCredential,
 } from './provider-credentials'
 
@@ -40,11 +43,6 @@ declare global {
 const MAX_PROVIDER_POLLS = 240
 const MAX_VIDEO_PROVIDER_POLLS = 1440
 const providerPollLimit = (job: JobRecord) => (job.mode === 'VIDEO' ? MAX_VIDEO_PROVIDER_POLLS : MAX_PROVIDER_POLLS) * requestedOutputCount(job)
-
-function noCompatibleAccounts(error: unknown) {
-  return error instanceof Sub2ApiError
-    && /no available compatible accounts|no available OpenAI accounts supporting model|pool=0/i.test(error.message)
-}
 
 function insufficientBalance(error: unknown) {
   if (!(error instanceof Error)) return false
@@ -117,7 +115,8 @@ async function finishCancellation(jobId: string, providerMayContinue = false) {
 async function finalizeResults(job: JobRecord, outputAssets: Awaited<ReturnType<typeof jobAssets>>, recovered = false) {
   const resolution = String(job.parameters.resolution || '').toUpperCase()
   const requestedSize = /^\s*(\d{2,6})\s*x\s*(\d{2,6})\s*$/i.exec(String(job.parameters.size || ''))
-  const minimumEdge = requestedSize
+  const exactOutput = job.mode === 'VIDEO' ? undefined : requestedImageOutput({ requested_width: job.parameters.requested_width, requested_height: job.parameters.requested_height }, job.prompt_original)
+  const minimumEdge = exactOutput ? Math.max(exactOutput.width, exactOutput.height) : requestedSize
     ? Math.max(Number(requestedSize[1]), Number(requestedSize[2]))
     : resolution === '4K' ? 3840 : resolution === '2K' ? 2048 : resolution === '1K' ? 1024 : 0
   const undersized = job.mode !== 'VIDEO' && minimumEdge > 0 && outputAssets.some((asset) => Math.max(asset.width || 0, asset.height || 0) > 0 && Math.max(asset.width || 0, asset.height || 0) < minimumEdge)
@@ -135,7 +134,7 @@ async function finalizeResults(job: JobRecord, outputAssets: Awaited<ReturnType<
     status: partial ? 'PARTIAL_SUCCESS' : 'COMPLETED',
     phase: partial ? 'partial' : 'completed',
     messageKey: partial ? 'creative.activity.partial' : 'creative.activity.completed',
-    eventPayload: { result_count: outputAssets.length, requested_count: count, resolution_warning: undersized, ...(recovered ? { recovered: true } : {}) },
+    eventPayload: { result_count: outputAssets.length, requested_count: count, resolution_warning: undersized, image_output: job.parameters.image_output_adjustments, ...(recovered ? { recovered: true } : {}) },
     resultCount: outputAssets.length,
     parameters: job.mode === 'VIDEO' ? { provider_result_urls: [], provider_result_offset: outputAssets.length } : undefined,
     completed: true,
@@ -146,14 +145,21 @@ async function persistResults(job: JobRecord, urls: string[], expectedCount: num
   if (!urls.length) throw new CreativeCoreError(502, 'EMPTY_PROVIDER_RESULT', 'Image provider completed without an image')
   const existing = await jobAssets(job.id, 'output')
   const remaining = Math.max(0, expectedCount - existing.length)
+  // Provider size is only a generation canvas; delivery uses the original request.
+  const requested = requestedImageOutput({ requested_width: job.parameters.requested_width, requested_height: job.parameters.requested_height }, job.prompt_original)
+  const adjustments = Array.isArray(job.parameters.image_output_adjustments) ? [...job.parameters.image_output_adjustments] : []
   for (let index = 0; index < Math.min(remaining, urls.length); index += 1) {
     const ordinal = existing.length + index
-    const asset = await storeCreativeResult(job.owner_id, urls[index], ordinal)
+    const asset = await storeCreativeResult(job.owner_id, urls[index], ordinal, 'result', requested)
     await attachJobAsset(job.id, asset.id, 'output', ordinal)
+    if (asset.image_output) adjustments[ordinal] = asset.image_output
+  }
+  if (adjustments.length) {
+    await transitionCreativeJob(job.id, { status: 'QUEUED', messageKey: 'creative.activity.validating', phase: 'validating', parameters: { image_output_adjustments: adjustments }, releaseLease: false })
   }
   const outputs = await jobAssets(job.id, 'output')
   if (outputs.length >= expectedCount) {
-    await finalizeResults(job, outputs)
+    await finalizeResults(await getJobInternal(job.id), outputs)
     return
   }
   await transitionCreativeJob(job.id, {
@@ -198,7 +204,12 @@ async function submitJob(job: JobRecord, apiKey: string, signal: AbortSignal) {
       attemptDelta: 1,
       releaseLease: false,
     })
-    const plan = await createCreativePlan({ apiKey, prompt: job.prompt_original, references, analysisMode: analysisMode(job), signal })
+    const plan = await createCreativePlan({
+      apiKey, prompt: job.prompt_original, references, analysisMode: analysisMode(job), signal,
+      plannerApiKey: job.parameters.provider_credential_id
+        ? async () => (await resolveStoredStudioCredential(job.owner_id, 'text', creativePlannerConfig().model)).apiKey
+        : undefined,
+    })
     if (await finishCancellation(job.id)) return
     compiledPrompt = compileCreativePrompt(
       job.prompt_original,
@@ -211,10 +222,14 @@ async function submitJob(job: JobRecord, apiKey: string, signal: AbortSignal) {
     )
     await transitionCreativeJob(job.id, {
       status: 'READY',
-      messageKey: 'creative.activity.planned',
+      messageKey: plan.fallback_reason === 'unavailable' || plan.fallback_reason === 'invalid_response'
+        ? 'creative.activity.planning_fallback' : plan.planner === 'deterministic' ? 'creative.activity.planned_direct' : 'creative.activity.planned',
       phase: 'planned',
       eventPayload: {
         planner: plan.planner,
+        fallback_reason: plan.fallback_reason,
+        planner_model: plan.planner_model,
+        reasoning_effort: plan.reasoning_effort,
         must_preserve: plan.must_preserve.slice(0, 4),
         composition: plan.composition,
       },
@@ -548,20 +563,18 @@ export async function runCreativeWorkerBatch(limit = 2, workerId = `worker_${ran
 }
 
 export function scheduleCreativeDrain() {
-  if (!creativeInProcessWorkerEnabled()) return
-  if (globalThis.__cinlanCreativeDrain) return
-  let processed = 0
-  globalThis.__cinlanCreativeDrain = new Promise((resolve) => setTimeout(resolve, 0))
-    .then(async () => {
-      for (let index = 0; index < 8; index += 1) {
-        const count = await runCreativeWorkerBatch(2, 'in_process')
-        processed += count
-        if (!count) break
-      }
-    })
-    .catch((error) => console.error('[creative-worker] in-process drain failed', { message: error instanceof Error ? error.message : String(error) }))
-    .finally(() => {
-      globalThis.__cinlanCreativeDrain = undefined
-      if (creativeInProcessWorkerEnabled()) setTimeout(scheduleCreativeDrain, processed > 0 ? 2600 : 5000)
-    })
+  if (!creativeInProcessWorkerEnabled() || globalThis.__cinlanCreativeDrain) return
+  const controller = new AbortController()
+  const config = creativeWorkerConfig()
+  globalThis.__cinlanCreativeDrain = Promise.resolve().then(() => runCreativeWorkerLoop({
+    ...config,
+    workerId: 'in_process',
+    signal: controller.signal,
+    runBatch: async (limit, workerId) => {
+      if (!creativeInProcessWorkerEnabled()) { controller.abort(); return 0 }
+      return runCreativeWorkerBatch(limit, workerId)
+    },
+    onError: (error) => console.error('[creative-worker] in-process claim failed', { message: error instanceof Error ? error.message : String(error) }),
+  })).catch((error) => console.error('[creative-worker] in-process drain failed', { message: error instanceof Error ? error.message : String(error) }))
+    .finally(() => { globalThis.__cinlanCreativeDrain = undefined })
 }

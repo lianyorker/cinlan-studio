@@ -1,8 +1,12 @@
 # Cinlan Studio（星澜绘坊）
 
-Cinlan Studio 是 Cinlan 的 AI 创作工作台，覆盖图片生成、图片编辑、结构化文字生成和可恢复的创作历史。`0.2.12` 使用 Next.js 同源 BFF、PostgreSQL Creative Core 与独立 Worker，使长时间任务在刷新页面或进程重启后仍可恢复。
+Cinlan Studio 是 Cinlan 的 AI 创作工作台，覆盖图片生成、图片编辑、结构化文字生成和可恢复的创作历史。`0.2.13` 使用 Next.js 同源 BFF、PostgreSQL Creative Core 与独立 Worker，使长时间任务在刷新页面或进程重启后仍可恢复。
 
 [English](./README.md) | **简体中文** | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [部署手册](./deploy/DEPLOY.md)
+
+## 0.2.13 修复
+
+发送后立即清空文字并保留失败恢复；手动重试原子替换失败记录、保留已有作品，并清理旧任务错误残留。详见 [v0.2.13 发布说明](./docs/releases/v0.2.13.md)。
 
 ## 0.2.12 修复
 

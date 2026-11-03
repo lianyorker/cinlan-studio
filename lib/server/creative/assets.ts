@@ -6,6 +6,7 @@ import { isIP } from 'node:net'
 import { extname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import sharp from 'sharp'
+import { MAX_IMAGE_OUTPUT_BYTES, renderImageOutput, type ImageOutputDimensions } from './image-output'
 import { creativeAssetRoot } from './config'
 import { CreativeCoreError } from './errors'
 import { createAssetRecord, findAssetByHash, getAssetInternal, type AssetRecord } from './repository'
@@ -366,9 +367,10 @@ async function limitedResponseBytes(response: Response, maxBytes = MAX_IMAGE_BYT
   return new Uint8Array(Buffer.concat(chunks, total))
 }
 
-export async function storeCreativeResult(ownerId: string, value: string, index: number, kind: 'result' | 'reference' = 'result') {
+export async function prepareCreativeImageResult(value: string, requested?: ImageOutputDimensions) {
+  if (value.startsWith('data:') && value.length > Math.ceil(MAX_IMAGE_OUTPUT_BYTES * 4 / 3) + 100) throw new CreativeCoreError(502, 'PROVIDER_RESULT_TOO_LARGE', 'Image result exceeded 20 MB')
   const data = parseDataImage(value)
-  if (data) return storeCreativeAsset({ ownerId, kind, bytes: data.bytes, mime: data.mime, originalName: `result-${index + 1}` })
+  if (data) return renderImageOutput(data.bytes, data.mime, requested)
 
   let url: URL
   try {
@@ -379,13 +381,25 @@ export async function storeCreativeResult(ownerId: string, value: string, index:
   const response = await fetchCreativeResult(url)
   if (!response.ok) throw new CreativeCoreError(502, 'PROVIDER_RESULT_DOWNLOAD_FAILED', `Image result download failed with HTTP ${response.status}`)
   const bytes = await limitedResponseBytes(response)
-  return storeCreativeAsset({
-    ownerId,
-    kind,
-    bytes,
-    mime: response.headers.get('content-type')?.split(';', 1)[0] || 'application/octet-stream',
-    originalName: `result-${index + 1}`,
-  })
+  const mime = response.headers.get('content-type')?.split(';', 1)[0] || 'application/octet-stream'
+  return renderImageOutput(bytes, mime, requested)
+}
+
+export async function storeCreativeResult(ownerId: string, value: string, index: number, kind: 'result' | 'reference' = 'result', requested?: ImageOutputDimensions) {
+  const result = await prepareCreativeImageResult(value, requested)
+  const asset = await storeCreativeAsset({ ownerId, kind, bytes: result.bytes, mime: result.mime, originalName: `result-${index + 1}` })
+  return { ...asset, image_output: result.adjustment }
+}
+
+/** Direct routes return the same rendered bytes that persistent jobs store. */
+export async function deliverDirectImageResults(urls: string[], requested?: ImageOutputDimensions) {
+  if (!requested) return { result_url: urls[0], result_urls: urls }
+  if (urls.length > 4) throw new CreativeCoreError(502, 'TOO_MANY_PROVIDER_RESULTS', 'Image provider returned more than four results')
+  const rendered = []
+  // Sequential processing bounds peak decoded-image memory for four-image jobs.
+  for (const url of urls) rendered.push(await prepareCreativeImageResult(url, requested))
+  const outputs = rendered.map((result) => 'data:' + result.mime + ';base64,' + Buffer.from(result.bytes).toString('base64'))
+  return { result_url: outputs[0], result_urls: outputs, thumbnail_url: outputs[0], cover_url: outputs[0], image_output: rendered.map((result) => result.adjustment) }
 }
 
 export async function storeCreativeVideoResult(ownerId: string, value: string, index: number, signal?: AbortSignal, kind: 'result' | 'reference' = 'result') {

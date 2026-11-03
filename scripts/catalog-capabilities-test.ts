@@ -51,6 +51,27 @@ async function main() {
   assert.equal(normalizeModels([{ id: 'flux-1-dev' }], noOverrides)[0].type, 'image')
   assert.equal(normalizeModels([{ id: 'unclassified-custom', capabilities: { durations: [7], image_input: true } }], noOverrides)[0].type, 'video')
   assert.equal(normalizeModels([{ id: 'gpt-image-2', form_config: { fields: [{ type: 'image_upload' }, { type: 'aspect_ratio', options: ['1:1'] }] } }], noOverrides)[0].type, 'image')
+
+  const imageWithEmptyConfig = normalizeModels([{ id: 'gpt-image-2', form_config: { fields: [] } }], noOverrides)[0]
+  assert.deepEqual(imageWithEmptyConfig.form_config, { fields: [{ type: 'quality', options: ['low', 'medium', 'high'], default: 'high' }] })
+  const imageWithMissingConfig = normalizeModels([{ id: 'gpt-image-2', form_config: {} }], noOverrides)[0]
+  assert.deepEqual(imageWithMissingConfig.form_config, { fields: [{ type: 'quality', options: ['low', 'medium', 'high'], default: 'high' }] })
+  const imageWithProviderQuality = normalizeModels([{ id: 'gpt-image-2-5-flare', form_config: { source: 'provider', fields: [
+    { type: 'quality', options: ['standard'] },
+    { type: 'image_upload', required: true },
+  ] } }], noOverrides)[0]
+  assert.deepEqual(imageWithProviderQuality.form_config, { source: 'provider', fields: [
+    { type: 'quality', options: ['standard'], default: 'standard' },
+    { type: 'image_upload', required: true },
+  ] })
+  assert.deepEqual(imageWithProviderQuality.capabilities?.qualities, ['standard'], 'UI and submission must share the provider quality enum')
+  const textWithEmptyConfig = normalizeModels([{ id: 'gpt-5.2', form_config: { fields: [] } }], noOverrides)[0]
+  assert.deepEqual(textWithEmptyConfig.form_config, { fields: [{ type: 'reasoning_effort', options: ['low', 'medium', 'high', 'xhigh'], default: 'xhigh' }] })
+  const textWithProviderReasoning = normalizeModels([{ id: 'gpt-5.2', form_config: { fields: [{ type: 'reasoning_effort', options: ['medium'] }] } }], noOverrides)[0]
+  assert.deepEqual(textWithProviderReasoning.form_config, { fields: [{ type: 'reasoning_effort', options: ['medium'], default: 'medium' }] })
+  const customImageQuality = normalizeModels([{ id: 'custom-image', type: 'image', form_config: { fields: [{ type: 'quality', options: ['standard'], default: 'standard' }] } }], noOverrides)[0]
+  assert.deepEqual(customImageQuality.form_config, { fields: [{ type: 'quality', options: ['standard'], default: 'standard' }] })
+  assert.deepEqual(customImageQuality.capabilities?.qualities, ['standard'])
   assert.throws(() => parseVideoCapabilityOverrides('{"model":{"image_input":true,"duratons":[8]}}'), VideoCapabilityConfigurationError)
 
   const fromFields = normalizeModels([{ id: 'specific-video', form_config: { fields: [

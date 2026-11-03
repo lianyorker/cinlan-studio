@@ -73,7 +73,7 @@ function explicitDimensions(prompt: string) {
 function namedAspectRatio(prompt: string) {
   const value = prompt.toLowerCase()
   if (/(超宽|宽屏|横幅|banner|header|封面横图|横版|横向|landscape|widescreen)/i.test(value)) return { width: 16, height: 9 }
-  if (/(手机壁纸|竖屏|竖版|竖向|portrait|story|shorts|reels)/i.test(value)) return { width: 9, height: 16 }
+  if (/(手机壁纸|竖屏|竖版|竖幅|竖向|portrait|story|shorts|reels)/i.test(value)) return { width: 9, height: 16 }
   if (/(方形|正方形|square|头像)/i.test(value)) return { width: 1, height: 1 }
   return undefined
 }

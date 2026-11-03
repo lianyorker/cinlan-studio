@@ -4,6 +4,8 @@ import { modelCapabilitiesForSlug } from '@/lib/model-capabilities'
 import { parseVideoCapabilityOverrides, resolveVideoCapabilities, videoCapabilitiesMetadata, videoFormConfig, VIDEO_CAPABILITIES_ENV } from '@/lib/video-capabilities'
 import { creativeCoreConfigured } from './config'
 import { creativeQuery } from './db'
+import { normalizeModels } from '../catalog'
+import { sub2apiFetch } from '../sub2api'
 
 type CapabilityRow = { model_slug: string; capabilities: unknown }
 
@@ -31,9 +33,15 @@ async function verifiedCapabilities(slugs: string[]) {
   return new Map(result.rows.map((row) => [row.model_slug, row.capabilities]))
 }
 
-export async function resolveModelCapabilities(slug: string, type: string) {
+export async function resolveModelCapabilities(slug: string, type: string, metadata?: { form_config?: unknown }) {
   const configured = (await verifiedCapabilities([slug])).get(slug)
-  return validCapabilities(configured) ? configured : modelCapabilitiesForSlug(slug, type)
+  return validCapabilities(configured) ? configured : modelCapabilitiesForSlug(slug, type, metadata)
+}
+
+export async function resolveProviderImageCapabilities(slug: string, apiKey: string) {
+  const catalog = await sub2apiFetch<unknown>('/v1/models', { apiKey, signal: AbortSignal.timeout(15_000) })
+  const model = normalizeModels(catalog).find((candidate) => candidate.slug === slug && candidate.type === 'image')
+  return resolveModelCapabilities(slug, 'image', model)
 }
 
 /** Pass the upstream /models entry as metadata when that model publishes constraints. */
@@ -64,6 +72,11 @@ export async function applyVerifiedCapabilities(models: Model[]) {
       })
       return { ...model, video_capabilities: video, form_config: videoFormConfig(video) }
     }
-    return validCapabilities(verified) ? { ...model, capabilities: verified } : model
+    if (!validCapabilities(verified)) return model
+    const fields = model.form_config?.fields as Array<Record<string, unknown>> | undefined
+    return { ...model, capabilities: verified, form_config: fields ? { ...model.form_config, fields: fields.map((field) => {
+      if (field.type !== 'quality') return field
+      return { ...field, options: verified.qualities, default: verified.qualities.includes(String(field.default)) ? field.default : verified.qualities.at(-1) }
+    }) } : model.form_config }
   })
 }

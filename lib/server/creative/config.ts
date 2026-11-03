@@ -20,7 +20,7 @@ export function creativeWorkerConfig() {
   const concurrency = Number(process.env.CREATIVE_WORKER_CONCURRENCY || 2)
   const intervalMs = Number(process.env.CREATIVE_WORKER_INTERVAL_MS || 1000)
   return {
-    concurrency: Number.isFinite(concurrency) ? Math.min(8, Math.max(1, concurrency)) : 2,
+    concurrency: Number.isFinite(concurrency) ? Math.min(8, Math.max(1, Math.floor(concurrency))) : 2,
     intervalMs: Number.isFinite(intervalMs) ? Math.min(30_000, Math.max(250, intervalMs)) : 1000,
   }
 }

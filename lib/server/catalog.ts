@@ -6,6 +6,7 @@ const IMAGE_QUALITY_FIELD = { type: 'quality', options: ['low', 'medium', 'high'
 const REASONING_EFFORT_FIELD = { type: 'reasoning_effort', options: ['low', 'medium', 'high', 'xhigh'], default: 'xhigh' }
 
 const FALLBACK = [
+  { id: 'gpt-image-2-5-sunburst', name: 'GPT Image 2.5 Sunburst', type: 'image', creator: 'OpenAI' },
   { id: 'gpt-image-2', name: 'GPT Image 2', type: 'image', creator: 'OpenAI' },
   { id: 'grok-imagine-image', name: 'Grok Imagine', type: 'image', creator: 'xAI' },
   { id: 'grok-imagine-video', name: 'Grok Imagine Video', type: 'video', creator: 'xAI' },
@@ -71,6 +72,47 @@ function formConfigFor(slug: string, type: Model['type']) {
   return undefined
 }
 
+type FormFieldRecord = Record<string, unknown>
+
+function formFieldRecord(value: unknown) {
+  return record(value) as FormFieldRecord | undefined
+}
+
+function mergeKnownFormField(fallback: FormFieldRecord, upstream: FormFieldRecord) {
+  const merged: FormFieldRecord = { ...fallback, ...upstream }
+  if (upstream.options === undefined) merged.options = fallback.options
+  if (upstream.default === undefined) {
+    const options = Array.isArray(upstream.options) && upstream.options.length > 0 ? upstream.options : fallback.options
+    merged.default = Array.isArray(options) && options.length > 0 && !options.includes(fallback.default) ? options[0] : fallback.default
+  }
+  return merged
+}
+
+/** Fill missing known controls without replacing explicit provider metadata. */
+function mergeFormConfig(slug: string, type: Model['type'], upstreamValue: unknown) {
+  const upstream = record(upstreamValue)
+  const fallback = formConfigFor(slug, type)
+  if (!fallback) return upstream
+
+  const fallbackFields = Array.isArray(fallback.fields) ? fallback.fields as FormFieldRecord[] : []
+  const upstreamFields = Array.isArray(upstream?.fields) ? upstream.fields : []
+  const fallbackByType = new Map(fallbackFields.map((field) => [String(field.type), field]))
+  const seen = new Set<string>()
+  const fields = upstreamFields.map((value) => {
+    const field = formFieldRecord(value)
+    const typeName = field ? String(field.type) : ''
+    const known = typeName ? fallbackByType.get(typeName) : undefined
+    if (!known || !field) return value
+    seen.add(typeName)
+    return mergeKnownFormField(known, field)
+  })
+  for (const field of fallbackFields) {
+    const typeName = String(field.type)
+    if (!seen.has(typeName) && !upstreamFields.some((value) => String(formFieldRecord(value)?.type) === typeName)) fields.push(field)
+  }
+  return { ...(upstream ?? {}), fields }
+}
+
 export interface CatalogOptions {
   videoOverrides?: Map<string, VideoModelCapabilities>
 }
@@ -92,8 +134,8 @@ export function normalizeModels(payload: unknown, options: CatalogOptions = {}):
     models.set(slug, {
       slug, name: string(entry.name) || displayName(slug), type,
       creator: string(entry.creator) || string(entry.provider) || creatorFor(slug, type),
-      form_config: video ? videoFormConfig(video) : record(entry.form_config) ?? formConfigFor(slug, type),
-      capabilities: modelCapabilitiesForSlug(slug, type),
+      form_config: video ? videoFormConfig(video) : mergeFormConfig(slug, type, entry.form_config),
+      capabilities: modelCapabilitiesForSlug(slug, type, { form_config: entry.form_config }),
       ...(video ? { video_capabilities: video } : {}),
     })
   }

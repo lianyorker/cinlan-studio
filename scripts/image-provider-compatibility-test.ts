@@ -47,6 +47,7 @@ async function main() {
     if (mode === 'auth') return json({ error: { code: 'invalid_api_key', message: 'invalid API key' } }, 401)
     if (mode === 'timeout') return json({ error: { code: 'timeout', message: 'upstream timed out' } }, 504)
     if (path.endsWith('/async')) {
+      if (mode === 'async-accepted') return json({ task_id: String(request.headers['idempotency-key']), status: 'running' })
       if (mode === 'opaque-async-terminal') return json(opaqueTerminalError, 502)
       if (mode === 'plaintext') { response.writeHead(400, { 'Content-Type': 'text/plain' }); response.end(asyncError.error.message); return }
       if (mode === 'async-json-200') return json(asyncError)
@@ -76,7 +77,7 @@ async function main() {
       if (mode === 'size-json-200') return json(widthError)
       return rejection(widthError)
     }
-    if (mode === 'group-after-safe' && calls.filter((call) => call.size === '1024x1024').length === 1) {
+    if (mode === 'group-after-safe' && synchronousCalls === 1) {
       return json({ error: { message: 'Image generation is not enabled for this group' } }, 400)
     }
     if (form) {
@@ -106,6 +107,8 @@ async function main() {
     async function check(name: string, run: () => Promise<void>) {
       caseCount += 1
       calls.length = 0
+      input.apiKey = 'test-only-key-' + caseCount
+      process.env.SUB2API_IMAGE_ENDPOINT_MODE = 'auto'
       try { await run() } catch (error) { failures.push(name + ': ' + (error instanceof Error ? error.message : String(error))) }
     }
     async function assertOriginalRequest(edit: boolean, model = input.model) {
@@ -137,7 +140,7 @@ async function main() {
       assert.deepEqual(input.parameters, originalParameters, 'Compatibility mutated caller parameters')
       assert.deepEqual(references, originalReferences, 'Compatibility mutated caller references')
     }
-    for (const variant of ['plaintext', 'json-string-400', 'async-json-200', 'async-sse-200', 'size-json-200', 'size-sse-200', 'nested-400', 'failed-envelope-null', 'nested-data-error', 'failed-envelope-nested', 'request-id-correlation', 'group-after-safe']) {
+    for (const variant of ['plaintext', 'json-string-400', 'async-json-200', 'async-sse-200', 'size-json-200', 'size-sse-200', 'nested-400', 'failed-envelope-null', 'nested-data-error', 'failed-envelope-nested', 'request-id-correlation']) {
       for (const edit of [false, true]) {
         await check(variant + (edit ? ' edits' : ' generations'), async () => {
           mode = variant
@@ -147,7 +150,6 @@ async function main() {
           const endpoint = '/v1/images/' + (edit ? 'edits' : 'generations')
           const paths = [endpoint + '/async', endpoint, endpoint]
           const sizes = ['720x1280', '720x1280', '1024x1024']
-          if (variant === 'group-after-safe') { paths.push(endpoint); sizes.push('1024x1024') }
           assert.deepEqual(calls.map((call) => call.path), paths, 'Retry re-probed an endpoint already known to be disabled')
           assert.deepEqual(calls.map((call) => call.size), sizes, 'Retry discarded the corrected size')
           assert.deepEqual(calls.slice(0, 2).map((call) => call.key), [input.idempotencyKey, input.idempotencyKey])
@@ -160,7 +162,6 @@ async function main() {
         })
       }
     }
-    let terminalRetryKey: string | undefined
     for (const edit of [false, true]) {
       await check('opaque async terminal stays terminal' + (edit ? ' edits' : ' generations'), async () => {
         mode = 'opaque-async-terminal'
@@ -176,22 +177,20 @@ async function main() {
         assert.equal(caught.retryable, false)
         await assertOriginalRequest(edit)
       })
-      await check('opaque terminal retry' + (edit ? ' edits' : ' generations'), async () => {
+      await check('opaque terminal never resubmits' + (edit ? ' edits' : ' generations'), async () => {
         mode = 'opaque-terminal-once'
         const retryInput = { ...input, parameters: { ...input.parameters, aspect_ratio: '1:1' }, references: edit ? references : [] }
-        const result = await requestProviderImage(retryInput)
-        assert.equal(result.status, 'COMPLETED')
+        await assert.rejects(requestProviderImage(retryInput), (error: unknown) => {
+          assert.ok(error instanceof Sub2ApiError)
+          assert.equal(shouldRetryCreativeError(error), false)
+          return true
+        })
         assert.deepEqual(calls.map((call) => call.path), [
           '/v1/images/' + (edit ? 'edits' : 'generations') + '/async',
           '/v1/images/' + (edit ? 'edits' : 'generations'),
-          '/v1/images/' + (edit ? 'edits' : 'generations'),
         ])
-        assert.deepEqual(calls.map((call) => call.size), ['1024x1024', '1024x1024', '1024x1024'])
-        assert.deepEqual(calls.slice(0, 2).map((call) => call.key), [input.idempotencyKey, input.idempotencyKey])
-        assert.match(calls[2].key, /^image-terminal-[0-9a-f]{64}$/)
-        assert.notEqual(calls[2].key, input.idempotencyKey)
-        terminalRetryKey ??= calls[2].key
-        assert.equal(calls[2].key, terminalRetryKey, 'Identical terminal retries must use the same deterministic key')
+        assert.deepEqual(calls.map((call) => call.size), ['1024x1024', '1024x1024'])
+        assert.deepEqual(calls.map((call) => call.key), [input.idempotencyKey, input.idempotencyKey])
         await assertOriginalRequest(edit)
       })
       await check('opaque terminal exhausted' + (edit ? ' edits' : ' generations'), async () => {
@@ -203,7 +202,7 @@ async function main() {
           caught = error
           return true
         })
-        assert.equal(calls.length, 3, 'Opaque terminal failure must be retried exactly once')
+        assert.equal(calls.length, 2, 'Opaque terminal failure must not be resubmitted')
         assert.equal(shouldRetryCreativeError(caught), false, 'Worker must not repeat an exhausted local retry')
         assert.ok(caught instanceof Sub2ApiError)
         assert.equal(caught.retryable, false)
@@ -271,8 +270,76 @@ async function main() {
         await assertOriginalRequest(edit, model)
       })
     }
+    for (const edit of [false, true]) {
+      const endpoint = '/v1/images/' + (edit ? 'edits' : 'generations')
+      await check('default sync and parameter isolation ' + endpoint, async () => {
+        delete process.env.SUB2API_IMAGE_ENDPOINT_MODE
+        mode = 'plaintext'
+        const parameters = { ...input.parameters, aspect_ratio: '1:1', provider_credential_id: 'internal-id', provider_group_id: 7,
+          provider_credential_rotation: 3, provider_credential_retry_count: 1, provider_credential_rejected_rotation: 2, retry_of_job_id: 'internal-job', parent_job_id: 'parent', analysis_mode: 'deep' }
+        await requestProviderImage({ ...input, parameters, references: edit ? references : [] })
+        assert.deepEqual(calls.map((call) => call.path), [endpoint])
+        assert.equal(calls[0].body.quality, 'high')
+        assert.equal(calls[0].body.reasoning_effort, undefined, 'Image quality is not reasoning effort')
+        for (const key of Object.keys(calls[0].body)) assert.ok(!key.startsWith('provider_') && !['retry_of_job_id', 'parent_job_id', 'analysis_mode'].includes(key))
+        assert.equal(parameters.provider_credential_id, 'internal-id')
+      })
+      await check('auto caches across jobs ' + endpoint, async () => {
+        mode = 'plaintext'
+        const next = { ...input, parameters: { ...input.parameters, aspect_ratio: '1:1' }, references: edit ? references : [] }
+        await requestProviderImage(next)
+        await requestProviderImage({ ...next, idempotencyKey: 'another-job' })
+        assert.deepEqual(calls.map((call) => call.path), [endpoint + '/async', endpoint, endpoint])
+        assert.equal(calls[2].key, 'another-job')
+        await requestProviderImage({ ...next, apiKey: 'isolated-credential-' + caseCount })
+        assert.equal(calls[3].path, endpoint + '/async', 'Different credentials must not share endpoint assumptions')
+      })
+      await check('async mode has no silent fallback ' + endpoint, async () => {
+        process.env.SUB2API_IMAGE_ENDPOINT_MODE = 'async'
+        mode = 'plaintext'
+        await assert.rejects(requestProviderImage({ ...input, references: edit ? references : [] }), Sub2ApiError)
+        assert.deepEqual(calls.map((call) => call.path), [endpoint + '/async'])
+      })
+      await check('auto coalesces concurrent endpoint probes ' + endpoint, async () => {
+        mode = 'plaintext'
+        const next = { ...input, parameters: { ...input.parameters, aspect_ratio: '1:1' }, references: edit ? references : [] }
+        const results = await Promise.all(Array.from({ length: 4 }, (_, index) => requestProviderImage({ ...next, idempotencyKey: 'parallel-job-' + index })))
+        assert.equal(results.every((result) => result.status === 'COMPLETED'), true)
+        assert.equal(calls.filter((call) => call.path.endsWith('/async')).length, 1)
+        assert.equal(calls.filter((call) => call.path === endpoint).length, 4)
+        assert.equal(new Set(calls.filter((call) => call.path === endpoint).map((call) => call.key)).size, 4, 'Discovery must not reuse another job submission')
+      })
+      await check('auto accepted concurrent jobs remain distinct ' + endpoint, async () => {
+        mode = 'async-accepted'
+        const results = await Promise.all(Array.from({ length: 4 }, (_, index) => requestProviderImage({ ...input, references: edit ? references : [], idempotencyKey: 'accepted-job-' + index })))
+        assert.deepEqual(results.map((result) => result.id), ['accepted-job-0', 'accepted-job-1', 'accepted-job-2', 'accepted-job-3'])
+        assert.equal(results.every((result) => result.status === 'IN_PROGRESS'), true)
+        assert.equal(calls.length, 4)
+        assert.equal(calls.every((call) => call.path === endpoint + '/async'), true)
+      })
+      await check('invalid mode is a terminal configuration error ' + endpoint, async () => {
+        process.env.SUB2API_IMAGE_ENDPOINT_MODE = 'invalid'
+        await assert.rejects(requestProviderImage({ ...input, references: edit ? references : [] }), (error: unknown) => {
+          assert.ok(error instanceof Sub2ApiError)
+          assert.equal(error.code, 'INVALID_IMAGE_ENDPOINT_MODE')
+          assert.equal(shouldRetryCreativeError(error), false)
+          return true
+        })
+        assert.equal(calls.length, 0)
+      })
+      await check('group rejection is terminal ' + endpoint, async () => {
+        mode = 'group-after-safe'
+        let caught: unknown
+        await assert.rejects(requestProviderImage({ ...input, parameters: { ...input.parameters, aspect_ratio: '1:1' }, references: edit ? references : [] }), (error: unknown) => {
+          caught = error
+          return error instanceof Sub2ApiError
+        })
+        assert.equal(calls.length, 2)
+        assert.equal(shouldRetryCreativeError(caught), false)
+      })
+    }
     assert.equal(failures.length, 0, failures.join('\n'))
-    console.log('Image provider compatibility test passed: ' + caseCount + ' cases covering envelopes, JSON strings, bounded fallback, opaque terminal retry, accepted work, stable corrected keys and exact request/reference retention')
+    console.log('Image provider compatibility test passed: ' + caseCount + ' cases covering endpoint modes/cache, parameter isolation, bounded size fallback, terminal failures and accepted-work protection')
   } finally {
     server.closeAllConnections()
     await new Promise<void>((resolveClose, reject) => server.close((error) => error ? reject(error) : resolveClose()))

@@ -1,31 +1,30 @@
 import { creativeWorkerConfig } from '../lib/server/creative/config'
 import { creativePool } from '../lib/server/creative/db'
 import { runCreativeWorkerBatch } from '../lib/server/creative/worker'
+import { runCreativeWorkerLoop } from '../lib/server/creative/worker-loop'
 
-let stopping = false
-process.on('SIGINT', () => { stopping = true })
-process.on('SIGTERM', () => { stopping = true })
+const shutdown = new AbortController()
+process.on('SIGINT', () => shutdown.abort())
+process.on('SIGTERM', () => shutdown.abort())
 
 async function main() {
   const config = creativeWorkerConfig()
   const workerId = `creative_${process.pid}`
   const once = process.argv.includes('--once')
-  let failureCount = 0
-  while (!stopping) {
-    try {
-      const claimed = await runCreativeWorkerBatch(config.concurrency, workerId)
-      failureCount = 0
-      if (once) break
-      if (!claimed) await new Promise((resolve) => setTimeout(resolve, config.intervalMs))
-    } catch (error) {
-      if (once) throw error
-      failureCount += 1
-      const delay = Math.min(30_000, config.intervalMs * 2 ** Math.min(5, failureCount - 1))
-      process.stderr.write(`[creative-worker] batch failed; retrying in ${delay}ms: ${error instanceof Error ? error.message : String(error)}\n`)
-      await new Promise((resolve) => setTimeout(resolve, delay))
-    }
+  try {
+    await runCreativeWorkerLoop({
+      ...config,
+      workerId,
+      once,
+      signal: shutdown.signal,
+      runBatch: runCreativeWorkerBatch,
+      onError: (error, delay, slotId) => {
+        process.stderr.write(`[creative-worker] ${slotId} failed; retrying in ${delay}ms: ${error instanceof Error ? error.message : String(error)}\n`)
+      },
+    })
+  } finally {
+    await creativePool().end()
   }
-  await creativePool().end()
 }
 
 main().catch((error) => {

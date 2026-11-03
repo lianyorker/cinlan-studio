@@ -102,11 +102,12 @@ export const ko = {
     reconnectApiKey: 'API Key 다시 연결',
     reload: '다시 불러오기',
     noModels: '이 계정 그룹에서 사용할 수 있는 {type} 모델이 없습니다.',
+    referenceEdit: '참조 이미지 편집',
     referenceImageRequired: '참조 이미지를 한 장 이상 업로드하세요.',
     referenceVideoRequired: '참조 영상을 업로드하세요.',
     groupImageDisabled: '이 브라우저 세션의 그룹에서는 이미지 생성이 활성화되어 있지 않습니다. 현재 API Key를 다시 연결하세요.',
     upstreamUnavailable: '이미지 서비스를 일시적으로 사용할 수 없습니다(502). 잠시 후 다시 시도하세요.',
-    noCompatibleAccounts: '현재 계정 그룹에 호환되는 이미지 생성 계정이 없습니다. Sub2API에서 활성화하거나 그룹을 변경하세요.',
+    noCompatibleAccounts: '업스트림에서 현재 이 요청을 처리할 수 있는 계정을 찾지 못했습니다. 채널 로그에서 모델·편집 지원, 동시 실행, 대기 제한 및 잔액을 확인하세요.',
     exampleFallbacks: [
       '투명 유리와 싱그러운 식물의 에디토리얼 정물, 부드러운 그림자, 깨끗한 배경, 고급 잡지 스타일',
       '구름 위의 미래적인 다실, 유선형 건축, 옅은 파랑과 따뜻한 흰색, 맑은 아침빛, 넉넉한 여백',
@@ -211,7 +212,8 @@ export const ko = {
   },
   modelPicker: { title: '모델 선택' },
   creative: {
-    analysis: '\ucc3d\uc791 \uacc4\ud68d', standard: '\ud45c\uc900', deep: '\uc2ec\uce35', activityTitle: '\ucc3d\uc791 \ud65c\ub3d9', cancel: '\ucde8\uc18c', cancelling: '\ucde8\uc18c \uc911', continueEdit: '\uacc4\uc18d \ud3b8\uc9d1', close: '\ucc3d\uc791 \ud65c\ub3d9 \ub2eb\uae30', noActivity: '\ucc3d\uc791 \uc791\uc5c5 \uc900\ube44 \uc911',
+    planningFallback: '\uacc4\ud68d\uc744 \uc0ac\uc6a9\ud560 \uc218 \uc5c6\uc5b4 \uc6d0\ub798 \uc9c0\uc2dc\ub85c \uacc4\uc18d\ud569\ub2c8\ub2e4', plannedDirect: '\uc6d0\ub798 \uc9c0\uc2dc\uac00 \uc900\ube44\ub428',
+    analysis: '\ucc3d\uc791 \uacc4\ud68d', standard: '\ubc14\ub85c', deep: '\uc2ec\uce35', activityTitle: '\ucc3d\uc791 \ud65c\ub3d9', cancel: '\ucde8\uc18c', cancelling: '\ucde8\uc18c \uc911', continueEdit: '\uacc4\uc18d \ud3b8\uc9d1', close: '\ucc3d\uc791 \ud65c\ub3d9 \ub2eb\uae30', noActivity: '\ucc3d\uc791 \uc791\uc5c5 \uc900\ube44 \uc911',
     created: '\ucc3d\uc791 \uc791\uc5c5\uc774 \uc0dd\uc131\ub428', analyzing: '\uc9c0\uc2dc\uc640 \ucc38\uace0 \uc774\ubbf8\uc9c0 \ubd84\uc11d \uc911', planned: '\ucc3d\uc791 \uacc4\ud68d\uc774 \uc900\ube44\ub428', queued: '\uc774\ubbf8\uc9c0 \uc0dd\uc131 \ub300\uae30\uc5f4\uc5d0 \ucd94\uac00\ub428', generating: '\uc774\ubbf8\uc9c0 \uc0dd\uc131 \uc911', pollRetrying: '\uc774\ubbf8\uc9c0 \uc11c\ube44\uc2a4 \ubcf5\uad6c \ub300\uae30 \uc911', validating: '\uacb0\uacfc \ud655\uc778 \ubc0f \uc800\uc7a5 \uc911', retrying: '\ucc3d\uc791 \uc791\uc5c5 \uc7ac\uc2dc\ub3c4 \uc911', partial: '\uc608\uc0c1\ubcf4\ub2e4 \uc801\uac70\ub098 \uc791\uc740 \uacb0\uacfc\ub85c \uc644\ub8cc\ub428', completed: '\ucc3d\uc791 \uc791\uc5c5\uc774 \uc644\ub8cc\ub428', cancellingActivity: '\uc791\uc5c5 \ucde8\uc18c\ub97c \uc694\uccad\ud568', cancelled: '\ucc3d\uc791 \uc791\uc5c5\uc774 \ucde8\uc18c\ub428', expired: '\ucc3d\uc791 \uc791\uc5c5 \uc2dc\uac04 \ucd08\uacfc', failed: '\ucc3d\uc791 \uc791\uc5c5\uc774 \uc2e4\ud328\ud568',
   },
   settings: {

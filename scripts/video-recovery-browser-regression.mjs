@@ -36,7 +36,7 @@ function installVideoRecoveryFixture() {
 
 export async function runVideoRecoveryBrowserRegression(client, { waitForEvaluation, click, selectModel }) {
   const { identifier } = await client.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installVideoRecoveryFixture.toString() + ')()' })
-  const busy = '[...document.querySelectorAll("button[aria-label=生成中]")].some((item) => item.offsetParent !== null)'
+  const busy = '[...document.querySelectorAll(".creative-pending-card")].some((item) => item.offsetParent !== null)'
   try {
     await client.send('Page.reload')
     await waitForEvaluation(client, 'document.readyState === "complete" && [...document.querySelectorAll("button")].some((item) => item.getAttribute("aria-label") === "视频")', 30_000)

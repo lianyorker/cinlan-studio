@@ -8,6 +8,8 @@ import { creativeTaskContract } from '@/lib/server/creative/contracts'
 import { creativeErrorResponse } from '@/lib/server/creative/http'
 import { submitCreativeImageJob } from '@/lib/server/creative/submission'
 import { normalizeGptImageSize, requestProviderImage } from '@/lib/server/creative/provider'
+import { imageOutputTaskId, requestedImageOutput } from '@/lib/server/creative/image-output'
+import { deliverDirectImageResults } from '@/lib/server/creative/assets'
 import { CreativeCoreError } from '@/lib/server/creative/errors'
 import { withStudioCredential } from '@/lib/server/creative/provider-credentials'
 
@@ -81,10 +83,12 @@ export async function POST(request: Request) {
     if (input.quality !== undefined) body.quality = input.quality
     if (input.size !== undefined) body.size = input.size
     const promptSize = imageSizeIntentFromPrompt(prompt)
+    const requestedSize = requestedImageOutput({ size: input.size }, prompt)
+    body.requested_width = requestedSize?.width
+    body.requested_height = requestedSize?.height
     const aspectRatio = String(input.aspect_ratio ?? input.aspectRatio ?? (/^gpt-image-/i.test(model) ? promptSize?.aspectRatio : '') ?? '')
     const resolution = String(input.resolution ?? '')
     if (/^gpt-image-/i.test(model)) {
-      const requestedSize = promptSize?.source === 'dimensions' ? promptSize : undefined
       body.size = normalizeGptImageSize(body.size, aspectRatio, resolution || '1K', requestedSize)
       const outputFormat = String(body.output_format || '').toLowerCase()
       const background = String(body.background || '').toLowerCase()
@@ -107,9 +111,12 @@ export async function POST(request: Request) {
     const urls = resultUrls(result)
     if (urls.length) {
       const resultId = id || requestId
-      return NextResponse.json({ ...mediaTaskDetails(result, resultId, 'image'), status: 'COMPLETED', result_url: urls[0], result_urls: urls, estimated_cost: null })
+      return NextResponse.json({ ...mediaTaskDetails(result, resultId, 'image'), status: 'COMPLETED', ...await deliverDirectImageResults(urls, requestedSize), estimated_cost: null })
     }
-    if (id) return NextResponse.json({ ...mediaTaskDetails(result, id, 'image'), status: 'IN_PROGRESS', estimated_cost: null })
+    if (id) {
+      const taskId = imageOutputTaskId(id, requestedSize)
+      return NextResponse.json({ ...mediaTaskDetails(result, taskId, 'image'), poll_url: `/api/v1/tasks/${encodeURIComponent(taskId)}?type=image&model=${encodeURIComponent(model)}`, status: 'IN_PROGRESS', estimated_cost: null })
+    }
     const upstreamError = resultError(result)
     if (upstreamError) throw new Error(upstreamError)
     throw new Error('Sub2API 未返回图片任务 ID 或图片结果')

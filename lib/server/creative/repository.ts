@@ -177,6 +177,98 @@ export async function createCreativeJob(input: {
   })
 }
 
+// Keep terminal attempts terminal: workers from an earlier attempt cannot write into
+// its replacement. The row lock makes retry a single, durable operation per source.
+export async function retryCreativeJob(ownerId: string, jobId: string, credential: {
+  id: string | null
+  groupId: number | null
+  rotationVersion: number
+} | null) {
+  return creativeTransaction(async (client) => {
+    const selected = await client.query<JobRecord>(
+      'SELECT * FROM creative_jobs WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL FOR UPDATE',
+      [jobId, ownerId]
+    )
+    const source = selected.rows[0]
+    if (!source) throw new CreativeCoreError(404, 'CREATIVE_JOB_NOT_FOUND', 'Creative job was not found')
+
+    // A replay of an old retry follows the existing lineage, even after another
+    // retry. Deleting a replacement must not resurrect the archived source.
+    let existing = source
+    while (typeof existing.parameters.retry_job_id === 'string') {
+      const replacement = await client.query<JobRecord>(
+        'SELECT * FROM creative_jobs WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL FOR UPDATE',
+        [existing.parameters.retry_job_id, ownerId]
+      )
+      if (!replacement.rows[0]) throw new CreativeCoreError(409, 'CREATIVE_RETRY_REMOVED', 'The retried creative job has been removed')
+      existing = replacement.rows[0]
+    }
+    if (existing.id !== source.id) return existing
+    if (source.status !== 'FAILED' && source.status !== 'EXPIRED') {
+      throw new CreativeCoreError(409, 'CREATIVE_JOB_NOT_RETRYABLE', 'Only failed or expired creative jobs can be retried')
+    }
+    if (source.lease_expires_at && new Date(source.lease_expires_at).getTime() > Date.now()) {
+      throw new CreativeCoreError(409, 'CREATIVE_JOB_LEASED', 'Creative job is still being processed')
+    }
+    const unavailable = await client.query(
+      `SELECT 1 FROM creative_job_assets ja LEFT JOIN creative_assets a ON a.id = ja.asset_id
+        WHERE ja.job_id = $1 AND ja.role IN ('input','mask')
+          AND (a.id IS NULL OR a.owner_id <> $2 OR a.deleted_at IS NOT NULL) LIMIT 1`,
+      [jobId, ownerId]
+    )
+    if (unavailable.rowCount) throw new CreativeCoreError(400, 'INVALID_JOB_ASSET', 'One or more creative assets are unavailable')
+
+    if (!credential) throw new CreativeCoreError(503, 'CREATIVE_CREDENTIAL_UNAVAILABLE', 'Creative Core credential is unavailable')
+    const id = 'job_' + randomUUID()
+    const parameters = {
+      ...source.parameters,
+      retry_of_job_id: source.id,
+      provider_result_urls: undefined,
+      provider_result_offset: undefined,
+      provider_credential_id: credential.id || undefined,
+      provider_group_id: credential.groupId || undefined,
+      provider_credential_rotation: credential.rotationVersion,
+      provider_credential_retry_count: 0,
+      provider_credential_rejected_rotation: 0,
+    }
+    await client.query(
+      `INSERT INTO creative_jobs(id, owner_id, mode, status, model, prompt_original, prompt_compiled, plan, parameters, idempotency_key)
+       VALUES($1,$2,$3,'CREATED',$4,$5,$6,$7::jsonb,$8::jsonb,$9)`,
+      [id, ownerId, source.mode, source.model, source.prompt_original, source.prompt_compiled,
+        source.plan ? JSON.stringify(source.plan) : null, JSON.stringify(parameters), 'retry_' + randomUUID()]
+    )
+    // Retain references and completed outputs, compacting any deleted output gaps.
+    // The worker requests only the remaining outputs under the new provider key.
+    await client.query(
+      `WITH outputs AS (
+         SELECT ja.ordinal, (row_number() OVER (ORDER BY ja.ordinal) - 1)::integer AS new_ordinal
+           FROM creative_job_assets ja JOIN creative_assets a ON a.id = ja.asset_id
+          WHERE ja.job_id = $2 AND ja.role = 'output' AND a.owner_id = $3 AND a.deleted_at IS NULL
+       )
+       INSERT INTO creative_job_assets(job_id, asset_id, role, ordinal)
+       SELECT $1, ja.asset_id, ja.role, CASE WHEN ja.role IN ('output','thumbnail') THEN o.new_ordinal ELSE ja.ordinal END
+         FROM creative_job_assets ja JOIN creative_assets a ON a.id = ja.asset_id
+         LEFT JOIN outputs o ON o.ordinal = ja.ordinal
+        WHERE ja.job_id = $2 AND a.owner_id = $3 AND a.deleted_at IS NULL
+          AND (ja.role IN ('input','mask') OR o.new_ordinal IS NOT NULL)`,
+      [id, source.id, ownerId]
+    )
+    const inserted = await client.query<JobRecord>(
+      `UPDATE creative_jobs SET result_count = (SELECT count(*) FROM creative_job_assets WHERE job_id = $1 AND role = 'output')
+        WHERE id = $1 RETURNING *`,
+      [id]
+    )
+    await client.query(
+      `UPDATE creative_jobs SET parameters = parameters || jsonb_build_object('retry_job_id', $2::text), updated_at = now()
+        WHERE id = $1`,
+      [source.id, id]
+    )
+    await appendEventWithClient(client, id, 'status', 'created', 'creative.activity.created', { mode: source.mode, retry_of_job_id: source.id })
+    await appendEventWithClient(client, source.id, 'status', 'retrying', 'creative.activity.retrying', { retry_job_id: id })
+    return inserted.rows[0]
+  })
+}
+
 export async function updateCreativeJobProviderCredential(jobId: string, input: {
   credentialId: string
   groupId: number
@@ -391,7 +483,7 @@ export async function listCreativeJobs(ownerId: string, input: { type?: 'image' 
   const page = Number.isFinite(input.page) ? Math.max(1, Math.floor(input.page!)) : 1
   const pageSize = Number.isFinite(input.pageSize) ? Math.min(100, Math.max(1, Math.floor(input.pageSize!))) : 24
   const activeStatuses = ['CREATED','ANALYZING','READY','QUEUED','RUNNING','VALIDATING','CANCEL_REQUESTED']
-  const filters = `j.owner_id = $1 AND j.deleted_at IS NULL
+  const filters = `j.owner_id = $1 AND j.deleted_at IS NULL AND NOT (j.parameters ? 'retry_job_id')
     AND ($2::text IS NULL OR ($2 = 'video' AND j.mode = 'VIDEO') OR ($2 = 'image' AND j.mode <> 'VIDEO'))
     AND ($3::text IS NULL OR j.model = $3)`
   const values = [ownerId, input.type === 'all' ? null : input.type ?? null, input.model?.trim() || null]
@@ -407,7 +499,7 @@ export async function listCreativeJobs(ownerId: string, input: { type?: 'image' 
     creativeQuery<{ count: string }>(
       `SELECT count(*)::text AS count FROM creative_job_assets ja
          JOIN creative_jobs j ON j.id = ja.job_id JOIN creative_assets a ON a.id = ja.asset_id
-        WHERE ${filters} AND j.status IN ('COMPLETED','PARTIAL_SUCCESS')
+        WHERE ${filters} AND (j.status IN ('COMPLETED','PARTIAL_SUCCESS') OR j.parameters ? 'retry_of_job_id')
           AND ja.role = 'output' AND a.deleted_at IS NULL`,
       values
     ),

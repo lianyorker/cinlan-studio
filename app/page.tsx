@@ -12,6 +12,7 @@ import { ConnectModal, type ConnectMode } from '@/components/connect-modal'
 import { useStudio } from '@/lib/studio'
 import { useI18n } from '@/lib/i18n'
 import { isLocalModel } from '@/lib/local/model'
+import { preferredModel } from '@/lib/model-selection'
 import type { Model } from '@/lib/types'
 
 const modelStorageKeys = {
@@ -20,20 +21,11 @@ const modelStorageKeys = {
   video: 'cinlan-model-video',
 } as const
 const generationModeStorageKey = 'cinlan-generation-mode'
-const defaultModelSlugs = { image: 'gpt-image-2', text: 'gpt-4.1-mini', video: 'seedance-2.0' } as const
 type GenerationTab = keyof typeof modelStorageKeys
 const generationTabs: GenerationTab[] = ['image', 'text', 'video']
 
 function isGenerationTab(tab: Tab): tab is keyof typeof modelStorageKeys {
   return tab === 'image' || tab === 'text' || tab === 'video'
-}
-
-function preferredModel(tab: keyof typeof modelStorageKeys, models: Model[], savedSlug: string | null, cloudOnly = false) {
-  const available = models.filter((candidate) => !candidate.is_coming_soon && (!cloudOnly || !isLocalModel(candidate)))
-  return available.find((candidate) => candidate.slug === savedSlug)
-    ?? available.find((candidate) => candidate.slug === defaultModelSlugs[tab])
-    ?? available.find((candidate) => !isLocalModel(candidate))
-    ?? available[0]
 }
 
 function SurfaceSkeleton({ tab }: { tab: 'image' | 'text' | 'video' }) {
@@ -180,7 +172,7 @@ export default function Studio() {
   }
 
   function useCloud() {
-    const cloudModel = imageModels.find((candidate) => candidate.slug === 'gpt-image-2' && !candidate.is_coming_soon) ?? imageModels.find((candidate) => !isLocalModel(candidate) && !candidate.is_coming_soon)
+    const cloudModel = preferredModel('image', imageModels, null, true)
     localStorage.setItem(generationModeStorageKey, 'cloud')
     setTab('image')
     if (cloudModel) {
@@ -189,7 +181,7 @@ export default function Studio() {
       if (!connected) openConnect('login')
       return
     }
-    localStorage.setItem(modelStorageKeys.image, defaultModelSlugs.image)
+    localStorage.removeItem(modelStorageKeys.image)
     setSelectedModels((current) => ({ ...current, image: null }))
     openConnect('login')
   }

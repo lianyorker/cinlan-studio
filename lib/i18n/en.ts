@@ -100,11 +100,12 @@ export const en = {
     reconnectApiKey: 'Reconnect API Key',
     reload: 'Reload',
     noModels: 'No {type} models are available for this account group.',
+    referenceEdit: 'Editing with reference',
     referenceImageRequired: 'Upload at least one reference image.',
     referenceVideoRequired: 'Upload a reference video.',
     groupImageDisabled: 'Image generation is not enabled for this browser session. Reconnect the current API Key.',
     upstreamUnavailable: 'Image service is temporarily unavailable (502). Please try again shortly.',
-    noCompatibleAccounts: 'This account group has no compatible image-generation accounts. Enable one in Sub2API or switch groups.',
+    noCompatibleAccounts: 'The upstream service currently has no schedulable account for this request. Check model/edit support, concurrency, cooldown and quota in the channel logs.',
     exampleFallbacks: [
       'Editorial still life with transparent glass vessels and fresh greenery, morning light, soft shadows, clean background, premium magazine photography',
       'Futuristic tea room above the clouds, flowing architecture, pale blue and warm white, luminous morning light, generous negative space',
@@ -209,7 +210,8 @@ export const en = {
   },
   modelPicker: { title: 'Choose a model' },
   creative: {
-    analysis: 'Planning', standard: 'Standard', deep: 'Deep', activityTitle: 'Creative activity', cancel: 'Cancel', cancelling: 'Cancelling', continueEdit: 'Continue editing', close: 'Close activity', noActivity: 'Preparing the creative task',
+    planningFallback: 'Planning unavailable; continuing with the original instruction', plannedDirect: 'Original instruction prepared',
+    analysis: 'Planning', standard: 'Direct', deep: 'Deep', activityTitle: 'Creative activity', cancel: 'Cancel', cancelling: 'Cancelling', continueEdit: 'Continue editing', close: 'Close activity', noActivity: 'Preparing the creative task',
     created: 'Creative task created', analyzing: 'Analyzing the instruction and references', planned: 'Creative plan prepared', queued: 'Queued for image generation', generating: 'Generating the image', pollRetrying: 'Waiting for the image service to recover', validating: 'Validating and saving the result', retrying: 'Retrying the creative task', partial: 'Completed with fewer or smaller results than requested', completed: 'Creative task completed', cancellingActivity: 'Cancellation requested', cancelled: 'Creative task cancelled', expired: 'Creative task expired', failed: 'Creative task failed',
   },
   settings: {

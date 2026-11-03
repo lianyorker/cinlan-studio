@@ -8,10 +8,11 @@ import { creativeSubmissionContext } from './context'
 import { CreativeCoreError } from './errors'
 import { createCreativeJob, creativeJobDto, getAssetForOwner, getJobForOwner, jobAssets } from './repository'
 import { scheduleCreativeDrain } from './worker'
-import { resolveModelCapabilities, resolveVideoModelCapabilities } from './capabilities'
-import { resolveStudioCredential, withStudioCredential } from './provider-credentials'
+import { resolveProviderImageCapabilities, resolveVideoModelCapabilities } from './capabilities'
+import { withStudioCredential } from './provider-credentials'
 import { sub2apiFetch } from '../sub2api'
 import { normalizeGptImageSize } from './provider'
+import { requestedImageOutput } from './image-output'
 
 type ParsedSubmission = {
   input: Record<string, unknown>
@@ -66,7 +67,7 @@ function normalizedParameters(input: Record<string, unknown>, capability: ModelC
   const promptSize = imageSizeIntentFromPrompt(prompt, capability.aspect_ratios)
   const explicitSize = typeof input.size === 'string' ? /^(\d{2,6})\s*[xX×*]\s*(\d{2,6})$/.exec(input.size.trim()) : null
   const explicitAspectRatio = explicitSize ? normalizeImageAspectRatio(`${explicitSize[1]}:${explicitSize[2]}`) : undefined
-  const aspectRatio = String(input.aspect_ratio ?? input.aspectRatio ?? promptSize?.aspectRatio ?? explicitAspectRatio ?? '')
+  const aspectRatio = String(input.aspect_ratio ?? input.aspectRatio ?? explicitAspectRatio ?? promptSize?.aspectRatio ?? '')
   const quality = String(input.quality ?? capability.qualities[capability.qualities.length - 1] ?? '')
   const resolution = String(input.resolution ?? capability.resolutions[capability.resolutions.length - 1] ?? '')
   const analysisMode: CreativeAnalysisMode = input.analysis_mode === 'standard' ? 'standard' : 'deep'
@@ -77,18 +78,15 @@ function normalizedParameters(input: Record<string, unknown>, capability: ModelC
   if (quality && !capability.qualities.includes(quality)) throw new CreativeCoreError(400, 'INVALID_IMAGE_QUALITY', 'Selected model does not support this quality')
   const normalizedResolution = resolution.toUpperCase()
   if (resolution && !capability.resolutions.includes(normalizedResolution) && !(gptFlexibleSize && ['1K', '2K', '4K'].includes(normalizedResolution))) throw new CreativeCoreError(400, 'INVALID_IMAGE_RESOLUTION', 'Selected model does not support this resolution')
-  const requestedPromptSize = promptSize?.source === 'dimensions' ? promptSize : undefined
-  const requestedSize = explicitSize
-    ? { width: Number(explicitSize[1]), height: Number(explicitSize[2]) }
-    : requestedPromptSize
+  const requestedSize = requestedImageOutput({ size: input.size }, prompt)
   const normalizedSize = gptFlexibleSize
     ? normalizeGptImageSize(input.size, aspectRatio, normalizedResolution || '1K', requestedSize)
     : (typeof input.size === 'string' && input.size.trim() ? input.size.trim() : undefined)
   return {
     count,
     aspect_ratio: aspectRatio || undefined,
-    requested_width: explicitSize ? Number(explicitSize[1]) : requestedPromptSize?.width,
-    requested_height: explicitSize ? Number(explicitSize[2]) : requestedPromptSize?.height,
+    requested_width: requestedSize?.width,
+    requested_height: requestedSize?.height,
     quality: quality || undefined,
     resolution: normalizedResolution || undefined,
     size: normalizedSize,
@@ -108,8 +106,9 @@ export async function submitCreativeImageJob(request: Request) {
   const prompt = String(parsed.input.prompt || '').trim()
   if (!model || !prompt) throw new CreativeCoreError(400, 'INVALID_CREATIVE_REQUEST', 'Model and prompt are required')
   if (model.length > 200 || prompt.length > IMAGE_PROMPT_MAX_LENGTH) throw new CreativeCoreError(400, 'CREATIVE_REQUEST_TOO_LARGE', 'Model or prompt exceeds the supported length')
-  const providerCredential = await resolveStudioCredential(session, 'image', model)
-  const capability = await resolveModelCapabilities(model, 'image')
+  const { providerCredential, capability } = await withStudioCredential(session, 'image', model, async (providerCredential) => ({
+    providerCredential, capability: await resolveProviderImageCapabilities(model, providerCredential.apiKey),
+  }))
   if (!capability?.text_to_image) throw new CreativeCoreError(400, 'MODEL_IMAGE_UNSUPPORTED', 'Selected model does not support image generation')
   const references = await inputAssets(owner.id, parsed)
   if (references.length && !capability.image_edit) throw new CreativeCoreError(400, 'MODEL_EDIT_UNSUPPORTED', 'Selected model does not support image editing')

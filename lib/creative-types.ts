@@ -39,6 +39,9 @@ export interface CreativePlan {
   composition: string
   output_checks: string[]
   planner: 'model' | 'deterministic'
+  fallback_reason?: 'disabled' | 'standard' | 'unavailable' | 'invalid_response'
+  planner_model?: string
+  reasoning_effort?: string
 }
 
 export interface CreativeJob {

@@ -150,6 +150,9 @@ async function expectCode(run: () => Promise<unknown>, code: string) {
     ['mock-sync-image', JSON.stringify(verifiedCapability)]
   )
   assert.deepEqual(await capabilities.resolveModelCapabilities('mock-sync-image', 'image'), verifiedCapability)
+  assert.deepEqual(await capabilities.resolveModelCapabilities('mock-sync-image', 'image', { form_config: { fields: [{ type: 'quality', options: ['standard'] }] } }), verifiedCapability, 'Verified constraints must override provider defaults')
+  const [verifiedModel] = await capabilities.applyVerifiedCapabilities([{ slug: 'mock-sync-image', type: 'image', name: 'Mock', creator: 'Test', form_config: { fields: [{ type: 'quality', options: ['standard'], default: 'standard' }] } }])
+  assert.deepEqual(verifiedModel.form_config?.fields, [{ type: 'quality', options: ['high'], default: 'high' }], 'UI must use the same verified quality contract as submission')
 
   const baseJob = {
     ownerId: ownerA.id,
@@ -237,6 +240,75 @@ async function expectCode(run: () => Promise<unknown>, code: string) {
   await repository.createCreativeVersion({ ownerId: ownerA.id, jobId: childJob.id, resultAssetId: resultAsset.id, prompt: 'child', parentJobId: idempotent[0].id })
   const lineage = await db.creativeQuery<{ parent_version_id: string }>('SELECT parent_version_id FROM creative_versions WHERE job_id = $1', [childJob.id])
   assert.equal(lineage.rows[0]?.parent_version_id, parentVersionId, 'Creative version lineage was not persisted')
+
+  // Retry is an atomic replacement: original keys, audit and terminal leases stay
+  // isolated while saved results and references continue in exactly one child.
+  const retryCredential = { id: null, groupId: null, rotationVersion: 0 }
+  const retrySource = await repository.createCreativeJob({ ...baseJob, mode: 'EDIT', parameters: { count: 3, provider_result_urls: ['stale'], provider_result_offset: 1 }, inputAssetIds: [asset.id], idempotencyKey: 'retry-source' })
+  const retryThumbnail = await repository.createAssetRecord({ ...resultAsset, id: 'asset_' + randomUUID(), kind: 'thumbnail', sha256: null })
+  await repository.attachJobAsset(retrySource.id, resultAsset.id, 'output', 2)
+  await repository.attachJobAsset(retrySource.id, retryThumbnail.id, 'thumbnail', 2)
+  await repository.transitionCreativeJob(retrySource.id, { status: 'EXPIRED', completed: true, providerTaskId: 'old-provider-task', providerRequestId: 'old-provider-request', attemptDelta: 5, pollDelta: 240, errorCode: 'EXPIRED', errorMessage: 'old error' })
+  const countBeforeRetry = (await repository.listCreativeJobs(ownerA.id)).total
+  await expectCode(() => repository.retryCreativeJob(ownerB.id, retrySource.id, retryCredential), 'CREATIVE_JOB_NOT_FOUND')
+  await db.creativeQuery("UPDATE creative_jobs SET lease_owner = 'old-worker', lease_expires_at = now() + interval '90 seconds' WHERE id = $1", [retrySource.id])
+  await expectCode(() => repository.retryCreativeJob(ownerA.id, retrySource.id, retryCredential), 'CREATIVE_JOB_LEASED')
+  assert.equal((await repository.getJobForOwner(ownerA.id, retrySource.id)).parameters.retry_job_id, undefined, 'Rejected retry archived the source')
+  await db.creativeQuery("UPDATE creative_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", [retrySource.id])
+  const replacements = await Promise.all(Array.from({ length: 8 }, () => repository.retryCreativeJob(ownerA.id, retrySource.id, retryCredential)))
+  assert.equal(new Set(replacements.map((job) => job.id)).size, 1, 'Concurrent retries created multiple replacements')
+  const replacement = replacements[0]
+  assert.notEqual(replacement.id, retrySource.id)
+  assert.equal(replacement.status, 'CREATED')
+  assert.equal(replacement.parameters.retry_of_job_id, retrySource.id)
+  assert.equal(replacement.parameters.count, 3)
+  assert.equal(replacement.parameters.provider_result_urls, undefined)
+  assert.equal(replacement.parameters.provider_result_offset, undefined)
+  assert.equal(replacement.result_count, 1)
+  assert.equal(replacement.error_code, null)
+  assert.equal(replacement.error_message, null)
+  assert.equal(replacement.provider_task_id, null)
+  assert.equal(replacement.provider_request_id, null)
+  assert.equal(replacement.attempt_count, 0)
+  assert.equal(replacement.poll_count, 0)
+  assert.equal(replacement.completed_at, null)
+  assert.equal(replacement.lease_owner, null)
+  assert.equal(replacement.lease_expires_at, null)
+  assert.notEqual(replacement.idempotency_key, retrySource.idempotency_key)
+  assert.deepEqual((await repository.jobAssets(replacement.id)).map(({ id, role, ordinal }) => ({ id, role, ordinal })), [
+    { id: asset.id, role: 'input', ordinal: 0 }, { id: resultAsset.id, role: 'output', ordinal: 0 },
+    { id: retryThumbnail.id, role: 'thumbnail', ordinal: 0 },
+  ])
+  const original = await repository.getJobForOwner(ownerA.id, retrySource.id)
+  assert.equal(original.status, 'EXPIRED')
+  assert.equal(original.idempotency_key, retrySource.idempotency_key)
+  assert.equal(original.parameters.retry_job_id, replacement.id)
+  assert.equal((await repository.createCreativeJob({ ...baseJob, idempotencyKey: 'retry-source' })).id, retrySource.id, 'Submission replay created another job after retry')
+  await expectCode(() => repository.transitionCreativeJob(retrySource.id, { status: 'RUNNING' }), 'CREATIVE_JOB_TERMINAL')
+  assert.equal(await repository.renewCreativeJobLease(retrySource.id, 'old-worker'), null)
+  const historyAfterRetry = await repository.listCreativeJobs(ownerA.id, { pageSize: 100 })
+  assert.equal(historyAfterRetry.total, countBeforeRetry)
+  assert.equal(historyAfterRetry.rows.some((job) => job.id === retrySource.id), false)
+  assert.equal(historyAfterRetry.rows.filter((job) => job.id === replacement.id).length, 1)
+  assert.equal(historyAfterRetry.workCount, 2, 'Retry hid or double-counted the preserved work')
+  assert.equal((await repository.listCreativeEvents(ownerA.id, retrySource.id)).filter((event) => event.message_key === 'creative.activity.retrying').length, 1)
+  assert.equal((await repository.listCreativeEvents(ownerA.id, replacement.id)).length, 1)
+  await expectCode(() => repository.retryCreativeJob(ownerA.id, replacement.id, retryCredential), 'CREATIVE_JOB_NOT_RETRYABLE')
+  await repository.transitionCreativeJob(replacement.id, { status: 'FAILED', completed: true })
+  const secondReplacement = await repository.retryCreativeJob(ownerA.id, replacement.id, retryCredential)
+  assert.equal((await repository.retryCreativeJob(ownerA.id, retrySource.id, retryCredential)).id, secondReplacement.id, 'An old retry replay did not resolve the latest replacement')
+  await repository.requestCreativeCancellation(ownerA.id, secondReplacement.id)
+  await repository.softDeleteCreativeJob(ownerA.id, secondReplacement.id)
+  await expectCode(() => repository.retryCreativeJob(ownerA.id, retrySource.id, retryCredential), 'CREATIVE_RETRY_REMOVED')
+  const afterDelete = await repository.listCreativeJobs(ownerA.id, { pageSize: 100 })
+  assert.equal(afterDelete.rows.some((job) => [retrySource.id, replacement.id, secondReplacement.id].includes(job.id)), false, 'Deleting a retry resurrected an archived attempt')
+  assert.equal((await repository.getAssetForOwner(ownerA.id, resultAsset.id)).id, resultAsset.id)
+
+  const missingInput = await repository.createCreativeJob({ ...baseJob, inputAssetIds: [asset.id], idempotencyKey: 'retry-missing-input' })
+  await repository.transitionCreativeJob(missingInput.id, { status: 'FAILED', completed: true })
+  await repository.softDeleteAsset(ownerA.id, asset.id)
+  await expectCode(() => repository.retryCreativeJob(ownerA.id, missingInput.id, retryCredential), 'INVALID_JOB_ASSET')
+  assert.equal((await repository.getJobForOwner(ownerA.id, missingInput.id)).parameters.retry_job_id, undefined, 'Failed transaction hid the source')
 
   process.stdout.write('PostgreSQL Creative Core integration test passed\n')
   } finally {

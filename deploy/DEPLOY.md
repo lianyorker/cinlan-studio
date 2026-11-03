@@ -25,7 +25,7 @@ Windows 上生成的 `.next/standalone` 含 Windows 原生依赖，不能上传�
 先在本地核对发布包输出的 SHA-256，再上传到服务器。以下文件名以当前版本为例，实际以发布包为准：
 
 ```bash
-sha256sum /tmp/cinlan-studio-0.2.12-linux-source.tar.gz
+sha256sum /tmp/cinlan-studio-0.2.14-linux-source.tar.gz
 ```
 
 创建系统用户和目录：
@@ -38,7 +38,7 @@ sudo install -d -o cinlan -g cinlan /opt/cinlan-studio /var/lib/cinlan-studio/as
 首次安装源码包：
 
 ```bash
-sudo -u cinlan tar -xzf /tmp/cinlan-studio-0.2.12-linux-source.tar.gz \
+sudo -u cinlan tar -xzf /tmp/cinlan-studio-0.2.14-linux-source.tar.gz \
   --strip-components=1 -C /opt/cinlan-studio
 cd /opt/cinlan-studio
 sudo -u cinlan npm ci
@@ -84,9 +84,19 @@ PGSSLMODE=disable
 
 `SUB2API_STUDIO_IMAGE_GROUP_ID`、`SUB2API_STUDIO_TEXT_GROUP_ID`、`SUB2API_STUDIO_VIDEO_GROUP_ID` 分别控制图像、文字、视频能力及侧边栏入口。未配置的能力不会显示；配置分组被确认删除后，对应能力返回 `STUDIO_GROUP_NOT_FOUND`，不会自动切换到其他分组。`SUB2API_STUDIO_GROUP_ID` 仅保留为旧版图片分组兼容项。
 
+图片请求默认使用同步 `/v1/images/generations` 和 `/v1/images/edits`，避免在未开启 async 的渠道上产生额外失败请求。上游支持异步任务时可设置 `SUB2API_IMAGE_ENDPOINT_MODE=async`；兼容部署可设置 `auto`，未支持的端点会按凭据、模型和生成/编辑路径缓存 10 分钟。`status=failed` 且无明确可重试依据、或分组未启用生图时不会自动重新提交；明确尺寸校验拒绝仍允许有限尺寸回退。
+
+新会话优先选择目录中的 `gpt-image-2-5-sunburst`，其次为 `gpt-image-2.5-sunburst`、`gpt-image-2`，不改写上游模型 ID。已有手动保存的模型选择继续保留。图片 `quality=high` 是输出质量，不是 `reasoning_effort`。
+
+“生图规划 · 直接”不调用文字规划模型；“深度”使用 `CREATIVE_PLANNER_MODEL` 和 `CREATIVE_PLANNER_EFFORT`，账号登录时通过文字分组的独立凭据调用。文字分组未配置、模型不可用或规划响应无效时，保留原始指令继续生图，并在创作活动中记录降级。`CREATIVE_PLANNER_ENABLED=false` 会隐藏规划选择器。规划检查项是提示约束，不代表生成后已执行视觉验收。
+
 `SUB2API_STUDIO_VIDEO_CAPABILITIES_MAP` 可按精确型号配置时长、比例和上传能力；格式示例见 `deploy/.env.production.example`。配置优先于数据库已验证能力和上游元数据，未知型号不会出现未经声明的上传、时长和比例控件。无效配置会明确返回配置错误。
 
 账号登录、2FA 和嵌入 SSO 是生产默认入口。只有明确设置 `CINLAN_ALLOW_API_KEY_LOGIN=true` 才显示手动 Key 登录。Web 与独立 Worker 必须加载相同的 `DATABASE_URL`、`CINLAN_SESSION_SECRET` 和 `CINLAN_STUDIO_INSTALLATION_ID`。
+
+`CREATIVE_WORKER_CONCURRENCY` 控制每个 Worker 进程的并行名额，默认 2，支持 1–8 的整数。0.2.13 起空闲名额独立领取任务，不等待整批结束；设置为 1 时仍是串行。前端可继续提交，超过名额的任务正常排队。上游账户并发和额度仍独立生效，不应仅为了清空队列盲目提高此值。
+
+`No available compatible accounts` 表示上游此刻无可调度账户，不能据此认定分组缺失。先按失败任务的原模型（历史重试不会使用输入框新选的模型）、文生图/编辑请求类型及渠道请求时间定位日志，再检查该账户的能力、占用、冷却和额度。
 
 不要把 `/etc/cinlan-studio.env` 复制回源码目录或发布包。
 
@@ -185,7 +195,7 @@ curl -sSI https://studio.cinlan.online/ | grep -iE 'content-security-policy|refe
 期望至少包含：
 
 ```text
-content-security-policy: frame-ancestors 'self' https://api.cinlan.online
+content-security-policy: default-src 'self'; ...; frame-ancestors 'self' https://api.cinlan.online
 referrer-policy: no-referrer
 ```
 

@@ -123,6 +123,7 @@ export const FALLBACK_IMAGE: Model[] = [
   { slug: 'grok-image', name: 'Grok Image', type: 'image', creator: 'xAI', credit_config: { cost: 2 } },
   { slug: 'recraft-v4', name: 'Recraft V4', type: 'image', creator: 'Recraft', credit_config: { cost: 2 } },
   { slug: 'qwen-image-2', name: 'Qwen Image 2', type: 'image', creator: 'Alibaba', credit_config: { cost: 2 } },
+  { slug: 'gpt-image-2-5-sunburst', name: 'GPT Image 2.5 Sunburst', type: 'image', creator: 'OpenAI' },
   { slug: 'gpt-image-2', name: 'GPT Image 2', type: 'image', creator: 'OpenAI', credit_config: { cost: 3 } },
   { slug: 'z-image', name: 'Z-Image', type: 'image', creator: 'Tongyi', credit_config: { cost: 2 } },
   { slug: 'ideogram-3', name: 'Ideogram 3', type: 'image', creator: 'Ideogram', credit_config: { cost: 2 } },

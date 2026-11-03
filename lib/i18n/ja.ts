@@ -102,11 +102,12 @@ export const ja = {
     reconnectApiKey: 'API Key を再接続',
     reload: '再読み込み',
     noModels: 'このアカウントグループで利用できる{type}モデルはありません。',
+    referenceEdit: '参照画像で編集',
     referenceImageRequired: '参照画像を1枚以上アップロードしてください。',
     referenceVideoRequired: '参照動画をアップロードしてください。',
     groupImageDisabled: 'このブラウザセッションのグループでは画像生成が有効ではありません。現在の API Key を再接続してください。',
     upstreamUnavailable: '画像サービスは一時的に利用できません（502）。しばらくしてから再試行してください。',
-    noCompatibleAccounts: '現在のアカウントグループに画像生成用のアカウントがありません。Sub2API で有効化するか、別のグループに切り替えてください。',
+    noCompatibleAccounts: '上流サービスで現在このリクエストを処理できるアカウントがありません。モデル・編集対応、同時実行数、クールダウン、残高をチャネルログで確認してください。',
     exampleFallbacks: [
       '透明なガラスと新鮮な植物のエディトリアル静物、柔らかな影、清潔な背景、上質な雑誌スタイル',
       '雲上の未来的な茶室、流線型の建築、淡い青と暖かな白、明るい朝の光、余白のある構図',
@@ -211,7 +212,8 @@ export const ja = {
   },
   modelPicker: { title: 'モデルを選択' },
   creative: {
-    analysis: '\u30af\u30ea\u30a8\u30a4\u30c6\u30a3\u30d6\u8a08\u753b', standard: '\u6a19\u6e96', deep: '\u6df1\u5ea6', activityTitle: '\u5236\u4f5c\u30a2\u30af\u30c6\u30a3\u30d3\u30c6\u30a3', cancel: '\u30ad\u30e3\u30f3\u30bb\u30eb', cancelling: '\u30ad\u30e3\u30f3\u30bb\u30eb\u4e2d', continueEdit: '\u7de8\u96c6\u3092\u7d9a\u3051\u308b', close: '\u30a2\u30af\u30c6\u30a3\u30d3\u30c6\u30a3\u3092\u9589\u3058\u308b', noActivity: '\u5236\u4f5c\u30bf\u30b9\u30af\u3092\u6e96\u5099\u4e2d',
+    planningFallback: '\u8a08\u753b\u304c\u5229\u7528\u3067\u304d\u306a\u3044\u305f\u3081\u3001\u5143\u306e\u6307\u793a\u3067\u7d9a\u884c', plannedDirect: '\u5143\u306e\u6307\u793a\u3092\u6e96\u5099\u3057\u307e\u3057\u305f',
+    analysis: '\u30af\u30ea\u30a8\u30a4\u30c6\u30a3\u30d6\u8a08\u753b', standard: '\u76f4\u63a5', deep: '\u6df1\u5ea6', activityTitle: '\u5236\u4f5c\u30a2\u30af\u30c6\u30a3\u30d3\u30c6\u30a3', cancel: '\u30ad\u30e3\u30f3\u30bb\u30eb', cancelling: '\u30ad\u30e3\u30f3\u30bb\u30eb\u4e2d', continueEdit: '\u7de8\u96c6\u3092\u7d9a\u3051\u308b', close: '\u30a2\u30af\u30c6\u30a3\u30d3\u30c6\u30a3\u3092\u9589\u3058\u308b', noActivity: '\u5236\u4f5c\u30bf\u30b9\u30af\u3092\u6e96\u5099\u4e2d',
     created: '\u5236\u4f5c\u30bf\u30b9\u30af\u3092\u4f5c\u6210\u3057\u307e\u3057\u305f', analyzing: '\u6307\u793a\u3068\u53c2\u7167\u753b\u50cf\u3092\u5206\u6790\u4e2d', planned: '\u5236\u4f5c\u8a08\u753b\u3092\u4f5c\u6210\u3057\u307e\u3057\u305f', queued: '\u753b\u50cf\u751f\u6210\u30ad\u30e5\u30fc\u306b\u8ffd\u52a0\u3057\u307e\u3057\u305f', generating: '\u753b\u50cf\u3092\u751f\u6210\u4e2d', pollRetrying: '\u753b\u50cf\u30b5\u30fc\u30d3\u30b9\u306e\u5fa9\u65e7\u3092\u5f85\u3063\u3066\u3044\u307e\u3059', validating: '\u7d50\u679c\u3092\u78ba\u8a8d\u3057\u4fdd\u5b58\u4e2d', retrying: '\u5236\u4f5c\u30bf\u30b9\u30af\u3092\u518d\u8a66\u884c\u4e2d', partial: '\u4e00\u90e8\u306e\u7d50\u679c\u3067\u5b8c\u4e86\u3057\u307e\u3057\u305f', completed: '\u5236\u4f5c\u30bf\u30b9\u30af\u304c\u5b8c\u4e86\u3057\u307e\u3057\u305f', cancellingActivity: '\u30ad\u30e3\u30f3\u30bb\u30eb\u3092\u30ea\u30af\u30a8\u30b9\u30c8\u3057\u307e\u3057\u305f', cancelled: '\u5236\u4f5c\u30bf\u30b9\u30af\u3092\u30ad\u30e3\u30f3\u30bb\u30eb\u3057\u307e\u3057\u305f', expired: '\u5236\u4f5c\u30bf\u30b9\u30af\u304c\u30bf\u30a4\u30e0\u30a2\u30a6\u30c8\u3057\u307e\u3057\u305f', failed: '\u5236\u4f5c\u30bf\u30b9\u30af\u306b\u5931\u6557\u3057\u307e\u3057\u305f',
   },
   settings: {

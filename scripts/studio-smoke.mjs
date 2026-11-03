@@ -5,6 +5,7 @@ import { runTextBrowserRegression } from './text-browser-regression.mjs'
 import { runImageDraftBrowserRegression } from './image-draft-browser-regression.mjs'
 import { runVideoRecoveryBrowserRegression } from './video-recovery-browser-regression.mjs'
 import { runAccountHistoryBrowserRegression } from './account-history-browser-regression.mjs'
+import { runImageControlsBrowserRegression } from './image-controls-browser-regression.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -14,6 +15,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const EXPECTED_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://api.fontshare.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.fontshare.com; img-src 'self' data: blob: https:; connect-src 'self' http://127.0.0.1:8188 http://localhost:8188; media-src 'self' data: blob: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://api.cinlan.online"
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 const FULL_MODELS = [
   'mock-async-image',
@@ -304,6 +306,10 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
     await client.send('Runtime.enable')
     await client.send('Network.enable')
     await client.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+      if (!sessionStorage.getItem('__cinlan_smoke_locale_initialized')) {
+        localStorage.setItem('locale', 'zh');
+        sessionStorage.setItem('__cinlan_smoke_locale_initialized', '1');
+      }
       const originalFetch = window.fetch.bind(window);
       const cancelledParallelJobs = new Set();
       let terminalDeleted = false;
@@ -483,6 +489,7 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
     await waitForEvaluation(client, `document.readyState === 'complete' && document.body.innerText.includes('Cinlan Studio')`, 60_000)
     await waitForEvaluation(client, `(() => { const logo = document.querySelector('[data-testid="brand-logo"]'); return logo?.complete && logo.naturalWidth > 0 })()`)
     assert.equal(await client.evaluate(`document.querySelector('[data-testid="brand-logo"]')?.getAttribute('src')`), '/brand/cinlan-mark.png')
+    await waitForEvaluation(client, `document.querySelector('button[aria-label="文字"]') !== null && document.querySelector('button[aria-label="视频"]') !== null`)
     assert.equal(await client.evaluate(`getComputedStyle(document.querySelector('button[aria-label="文字"]')).display !== 'none'`), true)
     assert.equal(await client.evaluate(`getComputedStyle(document.querySelector('button[aria-label="视频"]')).display !== 'none'`), true)
     assert.equal(requests.some((url) => url.startsWith('http://127.0.0.1:8188')), false, 'Cloud mode contacted the local runtime on load')
@@ -590,9 +597,8 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
     await runHistoryBrowserRegression(client, { waitForEvaluation, click })
 
     await client.evaluate(`(() => { localStorage.setItem('__cinlan_restore_smoke', '1'); location.reload(); return true })()`)
-    await waitForEvaluation(client, `document.querySelector('[data-testid="creative-activity"]') !== null`, 20_000)
-    await click(client, `item.getAttribute('data-testid') === 'creative-activity'`)
-    await waitForEvaluation(client, `document.querySelectorAll('[data-testid="creative-activity-panel"] li').length === 2`, 20_000)
+    await waitForEvaluation(client, `document.readyState === 'complete' && document.body.innerText.includes('Mock Sync Image')`, 30_000)
+    assert.equal(await client.evaluate(`document.querySelector('[data-testid="creative-activity"]')`), null, 'Historical terminal activity must not restore into the current composer')
     await client.evaluate(`(() => { localStorage.removeItem('__cinlan_restore_smoke'); location.reload(); return true })()`)
     await waitForEvaluation(client, `document.readyState === 'complete' && document.body.innerText.includes('Mock Sync Image')`, 30_000)
 
@@ -616,7 +622,7 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
     await client.evaluate(`(() => { localStorage.setItem('__cinlan_terminal_smoke', '1'); location.reload(); return true })()`)
     await waitForEvaluation(client, `document.querySelector('[data-testid="delete-creative-job"]') !== null`, 10_000)
     assert.equal(await client.evaluate(`window.__cinlanTerminalHistoryResolved`), false, 'Terminal task only appeared after the delayed history refresh')
-    assert.equal(await client.evaluate(`document.body.innerText.includes('Image generation is not enabled for this group')`), true, 'Terminal task did not expose its failure reason')
+    assert.equal(await client.evaluate(`document.body.innerText.includes('当前浏览器会话所在分组未启用生图')`), true, 'Terminal task did not expose its localized failure reason')
     await waitForEvaluation(client, `document.querySelector('[data-testid="history-work-count"]')?.textContent === '15 个作品'`, 10_000)
     const workCountBeforeDelete = await client.evaluate(`document.querySelector('[data-testid="history-work-count"]')?.textContent`)
     await click(client, `item.getAttribute('data-testid') === 'delete-creative-job' && !item.disabled`)
@@ -650,7 +656,7 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
     await waitForEvaluation(client, `document.body.innerText.includes('Mock Sync Image')`)
 
     await runComposerBrowserRegression(client, { waitForEvaluation, click, selectModel, png: PNG })
-    await runImageDraftBrowserRegression(client, { waitForEvaluation, click, png: PNG })
+    await runImageDraftBrowserRegression(client, { waitForEvaluation, click, selectModel, png: PNG })
 
     const promptFilled = await client.evaluate(`(() => {
       const input = document.querySelector('textarea');
@@ -709,8 +715,9 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
     const enterPrevented = await client.evaluate(`document.querySelector('textarea')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })) === false`)
     assert.equal(enterPrevented, true, 'Enter did not submit the image prompt')
     await waitForEvaluation(client, `document.querySelector('.creative-pending-card') !== null`)
-    assert.equal(await client.evaluate(`document.querySelector('textarea')?.value`), 'smoke sync image', 'In-flight generation discarded the retry draft')
-    assert.equal(await client.evaluate(`document.querySelector('[data-testid="reference-image-preview"]') !== null`), true, 'In-flight generation discarded its reference')
+    assert.equal(await client.evaluate(`document.querySelector('textarea')?.value`), '', 'In-flight generation did not clear submitted text')
+    assert.equal(await client.evaluate(`document.querySelector('[data-testid="reference-image-preview"]') === null`), true, 'In-flight generation did not consume its reference')
+    assert.equal(await client.evaluate(`document.querySelector('.composer-shell button[aria-label="生成"]') !== null`), true, 'Cloud generation replaced the next-submit action with a busy button')
     assert.equal(await client.evaluate(`document.querySelectorAll('.creative-pending-card').length`), 4, 'A four-image request did not render exactly four pending output cards')
     const pendingAnimation = await client.evaluate(`getComputedStyle(document.querySelector('.creative-pending-card'), '::before').animationName`)
     assert.equal(pendingAnimation, 'creativeSweep', 'Pending generation card has no transition animation')
@@ -728,7 +735,7 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
     await waitForEvaluation(client, `document.body.innerText.includes('Mock Text Two')`)
     await click(client, `item.getAttribute('aria-label') === '图片'`)
     await waitForEvaluation(client, `document.querySelector('img[src^="data:image/png;base64,"]') !== null`, 20_000)
-    await waitForEvaluation(client, `document.querySelector('[data-testid="generation-notice"]') === null`, 30_000)
+    await waitForEvaluation(client, `document.querySelector('.creative-pending-card') === null && document.querySelector('[data-testid="generation-notice"]') === null`, 30_000)
     await waitForEvaluation(client, `document.querySelector('textarea')?.value === '' && document.querySelector('[data-testid="reference-image-preview"]') === null`)
     const parallelImageCalls = upstreamRequests().filter((item) => item.path === '/v1/images/edits' && String(item.body?.prompt ?? '').includes('smoke sync image'))
     assert.equal(parallelImageCalls.length, 4, 'A four-image request did not submit four independent generation jobs')
@@ -815,6 +822,7 @@ async function runBrowserSmoke(appUrl, upstreamRequests) {
       true,
       'Selecting a composer option did not update its visible value'
     )
+    await runImageControlsBrowserRegression(client, { waitForEvaluation, click })
     await client.evaluate(`(() => { localStorage.setItem('locale', 'zh'); location.reload(); return true })()`)
     await waitForEvaluation(client, `document.body.innerText.includes('我的作品')`, 20_000)
 
@@ -1049,6 +1057,7 @@ async function main() {
       SUB2API_STUDIO_MODEL_GROUP_MAP: '',
       SUB2API_STUDIO_VIDEO_CAPABILITIES_MAP: JSON.stringify(Object.fromEntries(['mock-video-one', 'mock-video-two'].map((model) => [model, { durations: [4, 8], aspect_ratios: ['16:9', '9:16'], image_input: true, video_input: true, max_reference_images: 4, required_inputs: [], allow_mixed_inputs: false }]))),
       CREATIVE_PLANNER_ENABLED: 'true',
+      SUB2API_IMAGE_ENDPOINT_MODE: 'auto',
       SUB2API_BASE_URL: `http://127.0.0.1:${mockPort}`,
       SUB2API_STUDIO_IMAGE_GROUP_ID: '7',
       SUB2API_STUDIO_TEXT_GROUP_ID: '7',
@@ -1073,7 +1082,7 @@ async function main() {
 
     const rootResponse = await fetch(appUrl)
     assert.match(await rootResponse.text(), /\/brand\/cinlan-mark\.png/)
-    assert.equal(rootResponse.headers.get('content-security-policy'), "frame-ancestors 'self' https://api.cinlan.online")
+    assert.equal(rootResponse.headers.get('content-security-policy'), EXPECTED_CSP)
     assert.equal(rootResponse.headers.get('referrer-policy'), 'no-referrer')
     for (const name of ['editorial-still-life.webp', 'futuristic-tea-room.webp', 'indigo-botanical-poster.webp', 'rainy-cinematic-portrait.webp']) {
       const assetResponse = await fetch(`${appUrl}/inspiration/${name}`)
@@ -1315,8 +1324,9 @@ async function main() {
       body: JSON.stringify({ model: 'gpt-image-2', prompt: bannerPrompt, quality: 'high' }),
     })
     assert.equal(bannerGeneration.response.status, 200)
-    const bannerCall = requests.find((item) => item.path === '/v1/images/generations/async' && item.body?.prompt === bannerPrompt)
+    const bannerCall = requests.find((item) => item.path === '/v1/images/generations/async' && item.body?.prompt?.startsWith(bannerPrompt + '\n\nFinal delivery canvas:'))
     assert.equal(bannerCall?.body?.size, '1536x512')
+    assert.ok(bannerCall.body.prompt.includes('1600x440 pixels'))
     assert.equal(bannerCall?.body?.aspect_ratio, undefined)
 
     const squareGeneration = await fetchJson(`${appUrl}/api/v1/generate/image`, {
@@ -1379,10 +1389,10 @@ async function main() {
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ model: 'mock-group-retry-image', prompt: 'group retry smoke' }),
     })
-    assert.equal(groupRetryGeneration.response.status, 200)
-    assert.equal(groupRetryGeneration.value.status, 'COMPLETED')
-    assert.equal(groupRetryAttempts, 2)
+    assert.equal(groupRetryGeneration.response.status, 400)
+    assert.equal(groupRetryAttempts, 1, 'An unconfigured group must not be retried automatically')
     const groupRetryCalls = requests.filter((item) => item.body?.model === 'mock-group-retry-image')
+    assert.equal(groupRetryCalls.length, 1)
     assert.equal(new Set(groupRetryCalls.map((item) => item.headers['idempotency-key'])).size, 1)
 
     const textGeneration = await fetchJson(`${appUrl}/api/v1/generate/text`, {
@@ -1414,7 +1424,7 @@ async function main() {
       const browserImageCalls = requests.filter((item) => item.body?.prompt?.includes('User instruction: smoke sync image') && item.path.startsWith('/v1/images/edits'))
       const browserAsyncCalls = browserImageCalls.filter((item) => item.path === '/v1/images/edits/async')
       const browserSyncCalls = browserImageCalls.filter((item) => item.path === '/v1/images/edits')
-      assert.equal(browserAsyncCalls.length, 4)
+      assert.ok(browserAsyncCalls.length <= 1, 'Unsupported async edits must not be probed for every output')
       assert.equal(browserSyncCalls.length, 4)
       assert.equal(browserImageCalls.every((item) => item.body.n === undefined), true)
       assert.equal(browserImageCalls.every((item) => item.body.image?.type === 'image/png' && item.body.image?.size > 0), true)

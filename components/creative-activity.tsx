@@ -56,6 +56,8 @@ export function CreativeActivity({
       'creative.activity.created': t.creative.created,
       'creative.activity.analyzing': t.creative.analyzing,
       'creative.activity.planned': t.creative.planned,
+      'creative.activity.planning_fallback': t.creative.planningFallback,
+      'creative.activity.planned_direct': t.creative.plannedDirect,
       'creative.activity.queued': t.creative.queued,
       'creative.activity.generating': t.creative.generating,
       'creative.activity.poll_retrying': t.creative.pollRetrying,

@@ -33,8 +33,13 @@ export function isGptImageModel(slug: string) {
   return /^gpt-image-\d+(?:[.-][a-z0-9]+)*$/i.test(slug.trim())
 }
 
-export function modelCapabilitiesForSlug(slug: string, type: string): ModelCapabilities | undefined {
+export function modelCapabilitiesForSlug(slug: string, type: string, metadata?: { form_config?: unknown }): ModelCapabilities | undefined {
   if (type !== 'image') return undefined
-  if (isGptImageModel(slug) || slug.toLowerCase().startsWith('mock-')) return { ...GPT_IMAGE }
-  return { ...GENERIC_IMAGE }
+  const capability = { ...(isGptImageModel(slug) || slug.toLowerCase().startsWith('mock-') ? GPT_IMAGE : GENERIC_IMAGE) }
+  const config = metadata?.form_config as { fields?: Array<{ type?: string; options?: unknown }> } | undefined
+  const options = Array.isArray(config?.fields) ? config.fields.find((field) => field?.type === 'quality')?.options : undefined
+  if (Array.isArray(options) && options.length && options.every((value) => typeof value === 'string' && value.trim())) {
+    capability.qualities = [...new Set(options as string[])]
+  }
+  return capability
 }

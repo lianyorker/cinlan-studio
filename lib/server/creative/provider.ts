@@ -1,7 +1,17 @@
 import { createHash } from 'node:crypto'
+import { imageOutputComposition, validateImageOutputDimensions } from './image-output'
 import { mediaTaskDetails, providerTaskId, resultError, resultUrls } from '../generation'
 import { checkedImageProviderPayload, imagePayloadAccepted, ImageProviderResponseError, imageSubmissionAccepted } from './image-response'
 import { newRequestId, sanitizeHeader, Sub2ApiError, sub2apiFetch } from '../sub2api'
+
+const asyncEndpointCapabilities = new Map<string, { supported: boolean; expiresAt: number }>()
+const asyncEndpointProbes = new Map<string, Promise<void>>()
+const ASYNC_CAPABILITY_TTL_MS = 10 * 60_000
+
+function rememberAsyncEndpoint(key: string, supported: boolean) {
+  if (asyncEndpointCapabilities.size >= 256) asyncEndpointCapabilities.clear()
+  asyncEndpointCapabilities.set(key, { supported, expiresAt: Date.now() + ASYNC_CAPABILITY_TTL_MS })
+}
 
 export interface ProviderReference {
   bytes: Uint8Array
@@ -170,7 +180,7 @@ function editForm(input: {
   return form
 }
 
-function retryableGroupError(error: unknown) {
+function groupImageDisabled(error: unknown) {
   return error instanceof Sub2ApiError && !imageSubmissionAccepted(error) && /image generation is not enabled for this group/i.test(error.message)
 }
 
@@ -180,12 +190,6 @@ function opaqueTerminalFailure(error: unknown) {
   return /bad_response_status_code/i.test(summary)
     && /status\s*=\s*failed/i.test(summary)
     && /无明确可重试依据|no (?:clear|explicit) retry(?:able)? (?:basis|reason)/i.test(summary)
-}
-
-function retryableOpaqueTerminalFailure(error: unknown) {
-  if (!opaqueTerminalFailure(error)) return false
-  const summary = error instanceof Sub2ApiError ? `${error.code ?? ''} ${error.message}` : ''
-  return !/moderation|safety|content[ _-]?(?:policy|rule)|policy[ _-]?violation|nsfw|sexual|nudity|violence|self[ _-]?harm|审核|安全(?:策略|规则|拦截|拒绝)|内容(?:政策|策略|规则|审核)|违规|色情|裸露|暴力|自残/i.test(summary)
 }
 
 export function transparentBackgroundUnsupported(error: unknown) {
@@ -214,6 +218,8 @@ export async function requestProviderImage(input: {
   signal?: AbortSignal
 }) {
   const parameters = { ...input.parameters }
+  const requestedOutput = parameters.requested_width !== undefined || parameters.requested_height !== undefined
+    ? validateImageOutputDimensions(parameters.requested_width, parameters.requested_height) : undefined
   const aspectRatio = String(parameters.aspect_ratio ?? parameters.aspectRatio ?? '')
   const resolution = String(parameters.resolution ?? '')
   if (/^gpt-image-/i.test(input.model)) {
@@ -230,20 +236,32 @@ export async function requestProviderImage(input: {
   delete parameters.resolution
   delete parameters.requested_width
   delete parameters.requested_height
+  delete parameters.image_output_adjustments
   delete parameters.analysis_mode
   delete parameters.parent_job_id
   delete parameters.idempotency_key
   delete parameters.count
+  for (const key of Object.keys(parameters)) {
+    if (key.startsWith('provider_') || key === 'retry_of_job_id') delete parameters[key]
+  }
 
-  let synchronousOnly = false
+  const endpointMode = process.env.SUB2API_IMAGE_ENDPOINT_MODE?.trim().toLowerCase() || 'sync'
+  if (!['sync', 'async', 'auto'].includes(endpointMode)) {
+    const error = new Sub2ApiError(500, 'Invalid SUB2API_IMAGE_ENDPOINT_MODE; expected sync, async or auto', 'INVALID_IMAGE_ENDPOINT_MODE')
+    error.retryable = false
+    throw error
+  }
+  const editing = input.references.some((reference) => reference.role === 'input')
+  const endpoint = editing ? '/v1/images/edits' : '/v1/images/generations'
+  const endpointKey = createHash('sha256').update(input.apiKey).update(endpoint).update(input.model).digest('hex')
+  let synchronousOnly = endpointMode === 'sync'
   async function send(idempotencyKey: string) {
     const headers = { 'Idempotency-Key': sanitizeHeader(idempotencyKey) }
-    const editing = input.references.some((reference) => reference.role === 'input')
-    const endpoint = editing ? '/v1/images/edits' : '/v1/images/generations'
     async function attempt(synchronous: boolean) {
+      const prompt = imageOutputComposition(input.prompt, requestedOutput, parameters.size)
       const body = editing
-        ? editForm({ ...input, parameters, stream: synchronous, compiled: input.compiled ?? false })
-        : JSON.stringify({ ...parameters, model: input.model, prompt: input.prompt, ...(input.count > 1 ? { n: input.count } : {}) })
+        ? editForm({ ...input, prompt, parameters, stream: synchronous, compiled: input.compiled ?? false })
+        : JSON.stringify({ ...parameters, model: input.model, prompt, ...(input.count > 1 ? { n: input.count } : {}) })
       try {
         const result = await sub2apiFetch<unknown>(endpoint + (synchronous ? '' : '/async'), {
           apiKey: input.apiKey, method: 'POST',
@@ -261,10 +279,33 @@ export async function requestProviderImage(input: {
         throw error
       }
     }
+    if (endpointMode === 'auto' && !synchronousOnly) {
+      // Concurrent outputs share only endpoint discovery, never another job's result.
+      const pending = asyncEndpointProbes.get(endpointKey)
+      if (pending) await pending
+      input.signal?.throwIfAborted()
+      const cached = asyncEndpointCapabilities.get(endpointKey)
+      synchronousOnly = cached?.supported === false && cached.expiresAt > Date.now()
+    }
     if (!synchronousOnly) {
-      try { return await attempt(false) } catch (error) {
-        if (!shouldFallbackToSynchronousImageEndpoint(error)) throw error
+      let releaseProbe: (() => void) | undefined
+      const cached = asyncEndpointCapabilities.get(endpointKey)
+      if (endpointMode === 'auto' && (!cached || cached.expiresAt <= Date.now())) {
+        asyncEndpointProbes.set(endpointKey, new Promise<void>((resolve) => { releaseProbe = resolve }))
+      }
+      try {
+        const result = await attempt(false)
+        if (endpointMode === 'auto') rememberAsyncEndpoint(endpointKey, true)
+        return result
+      } catch (error) {
+        if (endpointMode !== 'auto' || !shouldFallbackToSynchronousImageEndpoint(error)) throw error
         synchronousOnly = true
+        rememberAsyncEndpoint(endpointKey, false)
+      } finally {
+        if (releaseProbe) {
+          asyncEndpointProbes.delete(endpointKey)
+          releaseProbe()
+        }
       }
     }
     return attempt(true)
@@ -272,33 +313,24 @@ export async function requestProviderImage(input: {
 
   let payload: unknown
   let idempotencyKey = input.idempotencyKey
-  let sizeRetried = false
-  let groupRetried = false
-  let opaqueTerminalRetried = false
+  // Explicit dimensions prefer an orientation-compatible standard canvas before
+  // the square compatibility fallback. Only rejected, unaccepted requests retry.
+  const sizeFallbacks = requestedOutput && requestedOutput.width !== requestedOutput.height
+    ? [requestedOutput.width > requestedOutput.height ? '1536x1024' : '1024x1536', GPT_IMAGE_PROVIDER_SAFE_SIZE]
+    : [GPT_IMAGE_PROVIDER_SAFE_SIZE]
+  const attemptedSizes = new Set([String(parameters.size)])
   for (;;) {
     try { payload = await send(idempotencyKey); break } catch (error) {
-      if (!sizeRetried && /^gpt-image-/i.test(input.model) && isGptImageSizeValidationError(error) && parameters.size !== GPT_IMAGE_PROVIDER_SAFE_SIZE) {
-        sizeRetried = true
-        parameters.size = GPT_IMAGE_PROVIDER_SAFE_SIZE
+      const fallbackSize = sizeFallbacks.find((size) => !attemptedSizes.has(size))
+      if (fallbackSize && /^gpt-image-/i.test(input.model) && isGptImageSizeValidationError(error)) {
+        parameters.size = fallbackSize
+        attemptedSizes.add(fallbackSize)
         // This is an explicitly rejected request with a changed body. Give it a
         // distinct, deterministic key so gateways do not replay the rejected size.
-        idempotencyKey = 'image-size-' + createHash('sha256').update(sanitizeHeader(input.idempotencyKey)).update(':').update(GPT_IMAGE_PROVIDER_SAFE_SIZE).digest('hex')
+        idempotencyKey = 'image-size-' + createHash('sha256').update(sanitizeHeader(input.idempotencyKey)).update(':').update(fallbackSize).digest('hex')
         continue
       }
-      if (!groupRetried && retryableGroupError(error)) {
-        groupRetried = true
-        await new Promise((resolve) => setTimeout(resolve, 800))
-        input.signal?.throwIfAborted()
-        continue
-      }
-      if (synchronousOnly && !opaqueTerminalRetried && retryableOpaqueTerminalFailure(error)) {
-        opaqueTerminalRetried = true
-        idempotencyKey = 'image-terminal-' + createHash('sha256').update(sanitizeHeader(idempotencyKey)).update(':opaque-terminal-failed').digest('hex')
-        await new Promise((resolve) => setTimeout(resolve, 800))
-        input.signal?.throwIfAborted()
-        continue
-      }
-      if (error instanceof Sub2ApiError && (isGptImageSizeValidationError(error) || retryableGroupError(error) || opaqueTerminalFailure(error))) {
+      if (error instanceof Sub2ApiError && (isGptImageSizeValidationError(error) || groupImageDisabled(error) || opaqueTerminalFailure(error))) {
         // Exhausted explicit rejections remain terminal even when a gateway
         // wraps the upstream response in an outer HTTP 502.
         error.retryable = false
