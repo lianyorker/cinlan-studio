@@ -10,9 +10,14 @@ const CSP_BASE = [
   "font-src 'self' data: https://fonts.gstatic.com https://cdn.fontshare.com",
   "img-src 'self' data: blob: https:",
   // The local ComfyUI client runs in the browser and uses the documented
-  // loopback endpoint. Keep the allowlist narrow instead of permitting all
-  // HTTP destinations; production provider traffic remains same-origin.
-  "connect-src 'self' http://127.0.0.1:8188 http://localhost:8188",
+  // loopback endpoint - but only exists at all when the local-generation
+  // feature flag is on. Gating on the flag rather than NODE_ENV keeps a
+  // production server that genuinely runs ComfyUI functional while stripping
+  // the loopback allowance (a fingerprint of the ComfyUI integration) from
+  // every deployment that has no local runtime.
+  "connect-src 'self'" + (process.env.NEXT_PUBLIC_LOCAL_GENERATION_ENABLED === 'true'
+    ? ' http://127.0.0.1:8188 http://localhost:8188'
+    : ''),
   "media-src 'self' data: blob: https:",
   "object-src 'none'",
   "base-uri 'self'",
