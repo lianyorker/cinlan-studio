@@ -19,7 +19,7 @@ function inferredAuthError(error: Error) {
     return { status: 503, code: 'STUDIO_SESSION_UNAVAILABLE', message: 'Studio session storage is not configured' }
   }
   if (/group|分组/i.test(message)) return { status: 409, code: 'STUDIO_GROUP_NOT_FOUND', message }
-  if (/credential|api key|key|密钥/i.test(message)) return { status: 503, code: 'STUDIO_CREDENTIAL_UNAVAILABLE', message }
+  if (/credential|\bapi[-_ ]key\b|密钥/i.test(message)) return { status: 503, code: 'STUDIO_CREDENTIAL_UNAVAILABLE', message }
   return null
 }
 
